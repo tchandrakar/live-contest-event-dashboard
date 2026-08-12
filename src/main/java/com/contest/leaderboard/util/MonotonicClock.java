@@ -1,4 +1,4 @@
-package com.contest.leaderboard.domain;
+package com.contest.leaderboard.util;
 
 import java.time.Duration;
 import java.time.Instant;

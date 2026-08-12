@@ -1,0 +1,400 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live contest leaderboard</title>
+<!--
+  Light webview for the leaderboard service. Deliberately dependency-free: no CDN links, no build
+  step, no framework. The service is expected to run in environments with no outbound network, so
+  an external <script src> would just fail and leave a dead page. Everything is inline.
+
+  Every URL here is relative, so the page works unchanged from whatever host/port HttpApi binds.
+-->
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff;
+    --fg: #16181d;
+    --muted: #5c6370;
+    --line: #d8dce3;
+    --panel: #f5f6f8;
+    --accent: #1b5fd9;
+    --bad-bg: #fdeceb;
+    --bad-fg: #96201a;
+    --final-bg: #eef4ff;
+    --final-fg: #1b3f8b;
+    --me-bg: #fff6d9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a;
+      --fg: #e6e8ec;
+      --muted: #99a1ad;
+      --line: #2c313a;
+      --panel: #1c1f25;
+      --accent: #7aa7ff;
+      --bad-bg: #3a1e1c;
+      --bad-fg: #ffb4ad;
+      --final-bg: #1b2740;
+      --final-fg: #b9cdff;
+      --me-bg: #3a3320;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 1.25rem;
+    background: var(--bg); color: var(--fg);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 60rem; margin: 0 auto; }
+  h1 { font-size: 1.3rem; margin: 0 0 .25rem; }
+  h2 { font-size: 1rem; margin: 0 0 .5rem; }
+  .muted { color: var(--muted); }
+  .row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: .2rem; }
+  label { font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  input, button, select {
+    font: inherit; padding: .4rem .55rem;
+    border: 1px solid var(--line); border-radius: 4px;
+    background: var(--bg); color: var(--fg);
+  }
+  button { cursor: pointer; background: var(--panel); }
+  button:hover { border-color: var(--accent); }
+  section {
+    border: 1px solid var(--line); border-radius: 6px;
+    padding: .85rem; margin: 1rem 0; background: var(--panel);
+  }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(--line); }
+  th { font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tr.me td { background: var(--me-bg); font-weight: 600; }
+  .banner { padding: .5rem .7rem; border-radius: 4px; margin-bottom: .6rem; }
+  .banner.final { background: var(--final-bg); color: var(--final-fg); font-weight: 600; }
+  .banner.error { background: var(--bad-bg); color: var(--bad-fg); }
+  .statusline { font-size: .82rem; color: var(--muted); margin-top: .5rem; }
+  .pill {
+    display: inline-block; padding: .05rem .45rem; border: 1px solid var(--line);
+    border-radius: 999px; font-size: .78rem;
+  }
+  .hidden { display: none; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Live contest leaderboard</h1>
+  <p class="muted" id="subtitle">Pick a contest to watch.</p>
+
+  <section>
+    <div class="row">
+      <div class="field">
+        <label for="contestId">Contest id</label>
+        <input id="contestId" list="contestList" size="24" placeholder="c1" autocomplete="off">
+        <datalist id="contestList"></datalist>
+      </div>
+      <div class="field">
+        <label for="userId">Your user id</label>
+        <input id="userId" size="18" placeholder="u1" autocomplete="off">
+      </div>
+      <button id="watchBtn" type="button">Watch</button>
+      <button id="refreshBtn" type="button">Refresh now</button>
+    </div>
+    <div class="statusline" id="contestMeta">No contest selected.</div>
+  </section>
+
+  <section>
+    <h2>Submit a score</h2>
+    <!-- Present so the board can be exercised without a debugger or a curl one-liner. -->
+    <form class="row" id="submitForm">
+      <div class="field">
+        <label for="submitUser">User id</label>
+        <input id="submitUser" size="18" placeholder="u1" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="submitScore">Score</label>
+        <input id="submitScore" type="number" min="0" max="1000000" step="1" size="10" placeholder="990">
+      </div>
+      <button type="submit">Submit</button>
+    </form>
+    <div class="statusline" id="submitStatus">&nbsp;</div>
+  </section>
+
+  <section>
+    <div class="banner final hidden" id="finalBanner">Final standings &mdash; this contest is closed.</div>
+    <div class="banner error hidden" id="errorBanner"></div>
+
+    <h2>Your rank</h2>
+    <div id="myRank" class="statusline">Enter a user id to see your position.</div>
+
+    <h2 style="margin-top:1rem">Top 25</h2>
+    <div id="boardState" class="statusline">Not loading yet.</div>
+    <table id="boardTable" class="hidden">
+      <thead>
+        <tr><th class="num">#</th><th>User</th><th class="num">Score</th></tr>
+      </thead>
+      <tbody id="boardBody"></tbody>
+    </table>
+    <div class="statusline" id="updatedLine">&mdash;</div>
+  </section>
+
+  <p class="muted" style="font-size:.8rem">
+    Rank is over players who have submitted at least once, not over registered users.
+    Live ranks come from the server's in-memory index; final ranks come from the stored results.
+  </p>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  // 30s is the poll interval the design sizes the server's top-N cache TTL under: the cache TTL and
+  // this interval are the same order, so a viewer never waits appreciably longer than one TTL for a
+  // change to appear, and N viewers of one contest still cost roughly one query per TTL.
+  var POLL_MS = 30000;
+  var LIMIT = 25;
+
+  var LS_CONTEST = "leaderboard.contestId";
+  var LS_USER = "leaderboard.userId";
+
+  var el = function (id) { return document.getElementById(id); };
+  var contestInput = el("contestId");
+  var userInput = el("userId");
+  var contestList = el("contestList");
+  var contestMeta = el("contestMeta");
+  var finalBanner = el("finalBanner");
+  var errorBanner = el("errorBanner");
+  var boardState = el("boardState");
+  var boardTable = el("boardTable");
+  var boardBody = el("boardBody");
+  var updatedLine = el("updatedLine");
+  var myRankBox = el("myRank");
+  var submitStatus = el("submitStatus");
+
+  var timer = null;
+  var inFlight = false;
+  var lastGoodAt = null;   // wall-clock of the last successful poll, or null if we never got one
+
+  function hhmmss(date) {
+    var p = function (n) { return (n < 10 ? "0" : "") + n; };
+    return p(date.getHours()) + ":" + p(date.getMinutes()) + ":" + p(date.getSeconds());
+  }
+
+  function show(node, on) { node.classList.toggle("hidden", !on); }
+
+  function setError(message) {
+    if (message) {
+      errorBanner.textContent = message;
+      show(errorBanner, true);
+    } else {
+      show(errorBanner, false);
+    }
+  }
+
+  // Every failure from the API carries {"code","message"}; a transport failure carries nothing at
+  // all. Both are surfaced verbatim rather than swallowed, so an unreachable API looks broken
+  // instead of looking like a leaderboard that stopped changing.
+  function ApiError(status, code, message) {
+    this.status = status;
+    this.code = code || "UNREACHABLE";
+    this.message = message || "API unreachable";
+  }
+  ApiError.prototype = Object.create(Error.prototype);
+
+  function api(method, path, body) {
+    var opts = { method: method, headers: { "Accept": "application/json" } };
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    return fetch(path, opts).then(function (res) {
+      return res.text().then(function (text) {
+        if (res.ok) {
+          if (!text) { return null; }               // POST /scores answers 200 with an empty body
+          try { return JSON.parse(text); }
+          catch (e) { throw new ApiError(res.status, "BAD_RESPONSE", "malformed JSON from server"); }
+        }
+        var code = "HTTP_" + res.status, msg = text || ("HTTP " + res.status);
+        try {
+          var env = JSON.parse(text);
+          if (env && env.code) { code = env.code; }
+          if (env && env.message) { msg = env.message; }
+        } catch (e) { /* non-JSON error page: keep the raw text */ }
+        throw new ApiError(res.status, code, msg);
+      });
+    }, function () {
+      throw new ApiError(0, "UNREACHABLE", "cannot reach the API (is the server running?)");
+    });
+  }
+
+  function currentContest() { return contestInput.value.trim(); }
+  function currentUser() { return userInput.value.trim(); }
+
+  function loadContestList() {
+    api("GET", "/contests").then(function (list) {
+      contestList.textContent = "";
+      (list || []).forEach(function (c) {
+        var opt = document.createElement("option");
+        opt.value = c.contestId;
+        opt.label = c.name + " (" + c.phase + ")";
+        contestList.appendChild(opt);
+      });
+    }, function () { /* the poll below reports connectivity; do not double-report here */ });
+  }
+
+  function renderBoard(payload) {
+    var entries = payload.entries || [];
+    boardBody.textContent = "";
+    if (entries.length === 0) {
+      show(boardTable, false);
+      boardState.textContent = "No scores submitted yet.";
+      return;
+    }
+    var me = currentUser();
+    entries.forEach(function (e) {
+      var tr = document.createElement("tr");
+      if (me && e.userId === me) { tr.className = "me"; }
+      [[e.rank, "num"], [e.userId, ""], [e.score, "num"]].forEach(function (cell) {
+        var td = document.createElement("td");
+        if (cell[1]) { td.className = cell[1]; }
+        td.textContent = String(cell[0]);       // textContent, never innerHTML: user ids are hostile
+        tr.appendChild(td);
+      });
+      boardBody.appendChild(tr);
+    });
+    show(boardTable, true);
+    boardState.textContent = "Showing top " + entries.length + " of " +
+      payload.submitterCount + " submitter" + (payload.submitterCount === 1 ? "" : "s") + ".";
+  }
+
+  function renderMeta(payload) {
+    var phase = payload.phase || "?";
+    contestMeta.textContent = "";
+    var pill = document.createElement("span");
+    pill.className = "pill";
+    pill.textContent = phase;
+    contestMeta.appendChild(document.createTextNode(payload.contestId + " · phase "));
+    contestMeta.appendChild(pill);
+    show(finalBanner, phase === "FINAL");
+  }
+
+  function refreshMyRank() {
+    var contestId = currentContest(), userId = currentUser();
+    if (!contestId || !userId) {
+      myRankBox.textContent = "Enter a user id to see your position.";
+      return;
+    }
+    api("GET", "/contests/" + encodeURIComponent(contestId) + "/rank/" + encodeURIComponent(userId))
+      .then(function (r) {
+        myRankBox.textContent = r.userId + " — rank " + r.rank + " of " + r.outOf +
+          " submitters, score " + r.score + " (" + r.phase + ")";
+      }, function (err) {
+        // 404 here is a real, expected state and not an error: the player simply has no entry.
+        // Saying so explicitly beats leaving the line blank and looking like a load failure.
+        if (err.status === 404 || err.code === "ENTRY_NOT_FOUND") {
+          myRankBox.textContent = userId + " has not submitted a score in this contest yet.";
+        } else {
+          myRankBox.textContent = "Could not read your rank: " + err.message;
+        }
+      });
+  }
+
+  function poll() {
+    var contestId = currentContest();
+    if (!contestId || inFlight) { return; }
+    inFlight = true;
+    if (!lastGoodAt) { boardState.textContent = "Loading…"; }
+
+    api("GET", "/contests/" + encodeURIComponent(contestId) + "/leaderboard?limit=" + LIMIT)
+      .then(function (payload) {
+        setError(null);
+        renderMeta(payload);
+        renderBoard(payload);
+        lastGoodAt = new Date();
+        updatedLine.textContent = "Last updated " + hhmmss(lastGoodAt) +
+          " · server computed at " + (payload.computedAt || "?") +
+          " · refreshing every " + (POLL_MS / 1000) + "s";
+        refreshMyRank();
+      }, function (err) {
+        // Keep whatever rows are on screen, but stop claiming they are current.
+        setError(err.code + ": " + err.message);
+        if (err.status === 404) {
+          show(boardTable, false);
+          boardState.textContent = "No such contest.";
+          show(finalBanner, false);
+        }
+        updatedLine.textContent = lastGoodAt
+          ? "STALE — last successful update " + hhmmss(lastGoodAt) + "; retrying every " + (POLL_MS / 1000) + "s"
+          : "Never loaded successfully.";
+      })
+      .then(function () { inFlight = false; }, function () { inFlight = false; });
+  }
+
+  function startWatching() {
+    var contestId = currentContest();
+    if (!contestId) {
+      setError("Enter a contest id first.");
+      return;
+    }
+    try {
+      localStorage.setItem(LS_CONTEST, contestId);
+      localStorage.setItem(LS_USER, currentUser());
+    } catch (e) { /* private mode / storage disabled: remembering is a nicety, not a requirement */ }
+
+    lastGoodAt = null;
+    setError(null);
+    boardBody.textContent = "";
+    show(boardTable, false);
+    boardState.textContent = "Loading…";
+    updatedLine.textContent = "—";
+    document.getElementById("subtitle").textContent = "Watching " + contestId + ".";
+
+    if (timer) { clearInterval(timer); }
+    timer = setInterval(poll, POLL_MS);
+    poll();
+  }
+
+  el("watchBtn").addEventListener("click", startWatching);
+  el("refreshBtn").addEventListener("click", poll);
+  contestInput.addEventListener("change", startWatching);
+  userInput.addEventListener("change", function () {
+    try { localStorage.setItem(LS_USER, currentUser()); } catch (e) {}
+    if (!el("submitUser").value) { el("submitUser").value = currentUser(); }
+    refreshMyRank();
+  });
+
+  el("submitForm").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var contestId = currentContest();
+    var userId = el("submitUser").value.trim() || currentUser();
+    var raw = el("submitScore").value.trim();
+    if (!contestId) { submitStatus.textContent = "Pick a contest first."; return; }
+    if (!userId) { submitStatus.textContent = "User id is required."; return; }
+    if (raw === "" || isNaN(Number(raw))) { submitStatus.textContent = "Score must be a number."; return; }
+
+    submitStatus.textContent = "Submitting…";
+    // attemptTime is left off: the server stamps it, and a browser clock is not worth trusting.
+    api("POST", "/contests/" + encodeURIComponent(contestId) + "/scores",
+        { userId: userId, score: Number(raw) })
+      .then(function () {
+        submitStatus.textContent = "Accepted at " + hhmmss(new Date()) +
+          " (a lower score than your best is accepted but does not change your entry).";
+        poll();
+      }, function (err) {
+        submitStatus.textContent = "Rejected — " + err.code + ": " + err.message;
+      });
+  });
+
+  try {
+    contestInput.value = localStorage.getItem(LS_CONTEST) || "";
+    userInput.value = localStorage.getItem(LS_USER) || "";
+  } catch (e) { /* ignore */ }
+  el("submitUser").value = userInput.value;
+
+  loadContestList();
+  if (contestInput.value) { startWatching(); }
+})();
+</script>
+</body>
+</html>

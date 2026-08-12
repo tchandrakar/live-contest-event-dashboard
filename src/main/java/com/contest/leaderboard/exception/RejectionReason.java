@@ -1,4 +1,4 @@
-package com.contest.leaderboard.domain;
+package com.contest.leaderboard.exception;
 
 /**
  * Why a request could not be served. These are domain outcomes; the mapping to

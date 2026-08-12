@@ -1,4 +1,4 @@
-package com.contest.leaderboard.domain;
+package com.contest.leaderboard.model;
 
 import java.util.HashMap;
 import java.util.Map;

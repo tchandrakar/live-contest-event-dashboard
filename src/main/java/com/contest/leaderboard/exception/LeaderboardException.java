@@ -1,4 +1,4 @@
-package com.contest.leaderboard.domain;
+package com.contest.leaderboard.exception;
 
 /** A request that cannot be served, carrying the reason the caller should see. */
 public class LeaderboardException extends RuntimeException {

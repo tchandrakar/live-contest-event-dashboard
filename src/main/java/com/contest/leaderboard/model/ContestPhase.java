@@ -1,4 +1,4 @@
-package com.contest.leaderboard.domain;
+package com.contest.leaderboard.model;
 
 /**
  * Where a contest sits in its lifecycle.
