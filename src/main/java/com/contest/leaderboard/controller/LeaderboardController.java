@@ -7,6 +7,8 @@ import com.contest.leaderboard.dto.CreateContestRequest;
 import com.contest.leaderboard.dto.HealthResponse;
 import com.contest.leaderboard.dto.LeaderboardResponse;
 import com.contest.leaderboard.dto.MyRankResponse;
+import com.contest.leaderboard.dto.NeighbourhoodResponse;
+import com.contest.leaderboard.dto.PlayerSearchResponse;
 import com.contest.leaderboard.dto.SubmitScoreRequest;
 import com.contest.leaderboard.exception.LeaderboardException;
 import com.contest.leaderboard.exception.RejectionReason;
@@ -47,6 +49,10 @@ public final class LeaderboardController {
     private static final String HTML_CONTENT_TYPE = "text/html; charset=utf-8";
     private static final String INDEX_RESOURCE = "/web/index.html";
     private static final int DEFAULT_LIMIT = 10;
+    private static final int DEFAULT_SEARCH_LIMIT = 20;
+    private static final int DEFAULT_WINDOW = 5;
+    private static final int MIN_WINDOW = 1;
+    private static final int MAX_WINDOW = 50;
     private static final int DEFAULT_GRACE_SECONDS = 5;
 
     private final LeaderboardService service;
@@ -110,7 +116,8 @@ public final class LeaderboardController {
         var segments = pathSegments(exchange);
         var method = exchange.getRequestMethod();
 
-        // segments: [contests] | [contests,id] | [contests,id,scores|leaderboard] | [contests,id,rank,userId]
+        // segments: [contests] | [contests,id] | [contests,id,scores|leaderboard|players|close]
+        //         | [contests,id,rank,userId] | [contests,id,rank,userId,around]
         if (segments.isEmpty() || !"contests".equals(segments.get(0))) {
             notFound(exchange);
             return;
@@ -149,6 +156,22 @@ public final class LeaderboardController {
                             methodNotAllowed(exchange, "GET, OPTIONS");
                         }
                     }
+                    case "players" -> {
+                        if ("GET".equals(method)) {
+                            respond(exchange, 200, searchPlayers(exchange, contestId));
+                        } else {
+                            methodNotAllowed(exchange, "GET, OPTIONS");
+                        }
+                    }
+                    case "close" -> {
+                        // POST, not DELETE: closing ends the contest early, it does not
+                        // remove it - the contest and its standings outlive the call.
+                        if ("POST".equals(method)) {
+                            respond(exchange, 200, toResponse(service.closeContest(contestId)));
+                        } else {
+                            methodNotAllowed(exchange, "POST, OPTIONS");
+                        }
+                    }
                     default -> notFound(exchange);
                 }
             }
@@ -161,6 +184,19 @@ public final class LeaderboardController {
                 var userId = requirePathParam(segments.get(3), "userId");
                 if ("GET".equals(method)) {
                     respond(exchange, 200, myRank(contestId, userId));
+                } else {
+                    methodNotAllowed(exchange, "GET, OPTIONS");
+                }
+            }
+            case 5 -> {
+                if (!"rank".equals(segments.get(2)) || !"around".equals(segments.get(4))) {
+                    notFound(exchange);
+                    return;
+                }
+                var contestId = requirePathParam(segments.get(1), "contestId");
+                var userId = requirePathParam(segments.get(3), "userId");
+                if ("GET".equals(method)) {
+                    respond(exchange, 200, neighbourhood(exchange, contestId, userId));
                 } else {
                     methodNotAllowed(exchange, "GET, OPTIONS");
                 }
@@ -246,11 +282,50 @@ public final class LeaderboardController {
 
     private LeaderboardResponse leaderboard(HttpExchange exchange, String contestId) {
         var contest = service.getContest(contestId);
-        int limit = limitFrom(exchange.getRequestURI().getRawQuery());
-        var entries = service.getLeaderboard(contestId, limit);
+        var query = exchange.getRequestURI().getRawQuery();
+        int offset = intParam(query, "offset", 0);
+        if (offset < 0) {
+            throw LeaderboardException.invalid("offset must not be negative, got " + offset);
+        }
+        var page = service.getLeaderboardPage(contestId, offset, limitFrom(query, DEFAULT_LIMIT));
         var now = clock.now();
+        // The page's own offset/limit are echoed rather than the requested ones: the
+        // service may have clamped them, and a paginating client must page from what it
+        // was actually served or it will skip or repeat rows.
         return new LeaderboardResponse(contestId, contest.phaseAt(now).name(), now,
-                service.submitterCount(contestId), entries);
+                service.submitterCount(contestId), page.offset(), page.limit(), page.hasMore(),
+                page.entries());
+    }
+
+    /**
+     * The view a player at rank 47,231 actually wants. Rank and score are read back out of
+     * the page rather than fetched separately, so the number shown and the row highlighted
+     * come from one snapshot and cannot disagree.
+     */
+    private NeighbourhoodResponse neighbourhood(HttpExchange exchange, String contestId, String userId) {
+        var contest = service.getContest(contestId);
+        int requested = intParam(exchange.getRequestURI().getRawQuery(), "window", DEFAULT_WINDOW);
+        int window = Math.min(Math.max(requested, MIN_WINDOW), MAX_WINDOW);
+        var page = service.getNeighbourhood(contestId, userId, window);
+        var self = page.entries().stream()
+                .filter(entry -> userId.equals(entry.userId()))
+                .findFirst()
+                .orElseThrow(() -> new LeaderboardException(RejectionReason.ENTRY_NOT_FOUND,
+                        "player '" + userId + "' has not submitted to contest '" + contestId + "'"));
+        var now = clock.now();
+        return new NeighbourhoodResponse(contestId, contest.phaseAt(now).name(), now, userId,
+                self.rank(), self.score(), service.submitterCount(contestId), page.entries());
+    }
+
+    private PlayerSearchResponse searchPlayers(HttpExchange exchange, String contestId) {
+        var contest = service.getContest(contestId);
+        var query = exchange.getRequestURI().getRawQuery();
+        // No default for q: an absent prefix would mean "match everything", which is a
+        // full-table scan dressed up as a search.
+        var prefix = required(stringParam(query, "q"), "q");
+        var matches = service.searchPlayers(contestId, prefix, limitFrom(query, DEFAULT_SEARCH_LIMIT));
+        return new PlayerSearchResponse(contestId, contest.phaseAt(clock.now()).name(), prefix,
+                matches.size(), matches);
     }
 
     private MyRankResponse myRank(String contestId, String userId) {
@@ -293,23 +368,41 @@ public final class LeaderboardController {
         return parsed;
     }
 
-    private int limitFrom(String rawQuery) {
-        var raw = queryParam(rawQuery, "limit");
-        if (raw == null || raw.isBlank()) {
-            return DEFAULT_LIMIT;
-        }
-        int limit;
-        try {
-            limit = Integer.parseInt(raw.trim());
-        } catch (NumberFormatException e) {
-            throw LeaderboardException.invalid("limit must be an integer, got '" + raw + "'");
-        }
+    private int limitFrom(String rawQuery, int defaultLimit) {
+        int limit = intParam(rawQuery, "limit", defaultLimit);
         if (limit < 1) {
             throw LeaderboardException.invalid("limit must be at least 1, got " + limit);
         }
         // Clamped, not rejected (F14): a caller asking for a million rows gets the biggest
         // page we are willing to build, and cannot use one request to sweep the table.
         return Math.min(limit, config.maxLeaderboardLimit());
+    }
+
+    /**
+     * Absent or empty means "use the default"; present but unparseable is a 400 naming the
+     * parameter. Falling back silently there would serve page 1 to a client that asked for
+     * {@code offset=abc} and hide the client's bug behind a plausible-looking board.
+     */
+    private static int intParam(String rawQuery, String name, int defaultValue) {
+        var raw = queryParam(rawQuery, name);
+        if (raw == null || raw.isBlank()) {
+            return defaultValue;
+        }
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (NumberFormatException e) {
+            throw LeaderboardException.invalid(name + " must be an integer, got '" + raw + "'");
+        }
+    }
+
+    /** Decoded and trimmed, with blank folded to null so callers need one absence check. */
+    private static String stringParam(String rawQuery, String name) {
+        var raw = queryParam(rawQuery, name);
+        if (raw == null) {
+            return null;
+        }
+        var trimmed = raw.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 
     /**
