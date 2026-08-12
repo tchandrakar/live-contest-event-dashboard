@@ -1,6 +1,8 @@
 package com.contest.leaderboard.integration;
 
 import com.contest.leaderboard.config.Config;
+import com.contest.leaderboard.exception.LeaderboardException;
+import com.contest.leaderboard.exception.RejectionReason;
 import com.contest.leaderboard.repository.ContestRepository;
 import com.contest.leaderboard.repository.Database;
 import com.contest.leaderboard.repository.EntryRepository;
@@ -9,7 +11,6 @@ import com.contest.leaderboard.service.LeaderboardService;
 import com.contest.leaderboard.service.SubmissionGate;
 import com.contest.leaderboard.service.TopNCache;
 import com.contest.leaderboard.util.MonotonicClock;
-
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -64,7 +65,7 @@ abstract class PostgresIntegrationTest {
                     POSTGRES.getJdbcUrl(),
                     POSTGRES.getUsername(),
                     POSTGRES.getPassword(),
-                    8,      // poolSize — enough for the concurrency tests to actually overlap
+                    16,     // poolSize — enough for the concurrency tests to actually overlap
                     0,      // httpPort — no HTTP server in these tests
                     5,      // topNCacheTtlSeconds
                     100,    // maxLeaderboardLimit
@@ -109,6 +110,41 @@ abstract class PostgresIntegrationTest {
             }
             return null;
         });
+    }
+
+    /**
+     * Submits, retrying only when the connection pool sheds the request.
+     *
+     * <p>The pool is small and its acquisition timeout is deliberately short, because a
+     * request that cannot get a connection quickly has already burned most of its 1
+     * second budget and is better off being told to retry. That means a test which
+     * releases hundreds of submissions simultaneously will legitimately see
+     * {@code STORE_UNAVAILABLE} — that is the backpressure working, not a defect.
+     *
+     * <p>These tests are asserting the <em>merge rule</em> under concurrency, not the
+     * pool's capacity, so shed requests are retried rather than failed. Retrying is safe
+     * precisely because of the property under test: the conditional upsert is idempotent,
+     * so a repeated submission is either an improvement or a no-op. Every other rejection
+     * propagates untouched.
+     */
+    protected void submitWithBackpressureRetry(String contestId, String userId, int score) {
+        int attempts = 0;
+        while (true) {
+            try {
+                service.submitScore(contestId, userId, score, null);
+                return;
+            } catch (LeaderboardException e) {
+                if (e.reason() != RejectionReason.STORE_UNAVAILABLE || ++attempts >= 25) {
+                    throw e;
+                }
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+            }
+        }
     }
 
     /** Runs a statement against the test database, for assertions that read raw rows. */

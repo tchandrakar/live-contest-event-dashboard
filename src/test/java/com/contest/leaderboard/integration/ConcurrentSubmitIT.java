@@ -62,7 +62,7 @@ class ConcurrentSubmitIT extends PostgresIntegrationTest {
 
         runConcurrently(threads, thread -> {
             for (int i = 0; i < perThread; i++) {
-                service.submitScore(contestId, "solo", scores.get(thread * perThread + i), null);
+                submitWithBackpressureRetry(contestId, "solo", scores.get(thread * perThread + i));
             }
         });
 
@@ -97,7 +97,7 @@ class ConcurrentSubmitIT extends PostgresIntegrationTest {
         runConcurrently(players, index -> {
             String userId = userIds.get(index);
             for (int score : plan.get(userId)) {
-                service.submitScore(contestId, userId, score, null);
+                submitWithBackpressureRetry(contestId, userId, score);
             }
         });
 
@@ -153,7 +153,7 @@ class ConcurrentSubmitIT extends PostgresIntegrationTest {
         runConcurrently(players, index -> {
             String userId = "u" + index;
             for (int i = 0; i < 8; i++) {
-                service.submitScore(contestId, userId, random.nextInt(5_000), null);
+                submitWithBackpressureRetry(contestId, userId, random.nextInt(5_000));
             }
         });
 
@@ -188,7 +188,7 @@ class ConcurrentSubmitIT extends PostgresIntegrationTest {
             // gate before anything durable happens.
             int score = thread % 2 == 0 ? 1_000 : Entry.MAX_SCORE + 1;
             try {
-                service.submitScore(contestId, "u" + thread, score, null);
+                submitWithBackpressureRetry(contestId, "u" + thread, score);
             } catch (RuntimeException expected) {
                 // asserted below by absence of a row
             }
