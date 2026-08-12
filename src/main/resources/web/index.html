@@ -4,12 +4,19 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Live contest leaderboard</title>
+<!-- Inline data: URI rather than a file, so the browser's automatic /favicon.ico request never
+     leaves the page and never shows up as a console error on a server that serves only the API. -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%232563eb'/%3E%3Crect x='3' y='8' width='2.5' height='5' fill='white'/%3E%3Crect x='6.75' y='4' width='2.5' height='9' fill='white'/%3E%3Crect x='10.5' y='6' width='2.5' height='7' fill='white'/%3E%3C/svg%3E">
 <!--
-  Light webview for the leaderboard service. Deliberately dependency-free: no CDN links, no build
-  step, no framework. The service is expected to run in environments with no outbound network, so
-  an external <script src> would just fail and leave a dead page. Everything is inline.
+  Single-file webview for the leaderboard service. Deliberately dependency-free: no CDN links, no
+  build step, no framework, no external font or image. The service is expected to run in
+  environments with no outbound network, so an external <script src> would just fail and leave a
+  dead page. Everything is inline, and every URL is relative so the page works unchanged from
+  whatever host/port HttpApi binds.
 
-  Every URL here is relative, so the page works unchanged from whatever host/port HttpApi binds.
+  The board is 100,000 players deep. The three views that make that legible are pagination, the
+  neighbourhood around one player, and prefix search — the top-25 table this file used to be showed
+  0.025% of the field.
 -->
 <style>
   :root {
@@ -18,183 +25,421 @@
     --fg: #16181d;
     --muted: #5c6370;
     --line: #d8dce3;
-    --panel: #f5f6f8;
+    --panel: #f7f8fa;
+    --panel-2: #eef0f4;
     --accent: #1b5fd9;
+    --accent-fg: #ffffff;
     --bad-bg: #fdeceb;
-    --bad-fg: #96201a;
-    --final-bg: #eef4ff;
-    --final-fg: #1b3f8b;
-    --me-bg: #fff6d9;
+    --bad-fg: #8f1f19;
+    --bad-line: #e8b4b0;
+    --good-fg: #1a6b3c;
+    --me-bg: #fff3cf;
+    --me-line: #d9a400;
+    /* phase badge palette, one distinct hue per lifecycle state */
+    --ph-scheduled-bg: #e5e8ee; --ph-scheduled-fg: #3d4552;
+    --ph-running-bg:   #dcf3e4; --ph-running-fg:   #14602f;
+    --ph-grace-bg:     #fdeecb; --ph-grace-fg:     #7a4a00;
+    --ph-finalising-bg:#ece0fb; --ph-finalising-fg:#4d2585;
+    --ph-final-bg:     #dde8ff; --ph-final-fg:     #17356f;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #14161a;
+      --bg: #131519;
       --fg: #e6e8ec;
-      --muted: #99a1ad;
-      --line: #2c313a;
-      --panel: #1c1f25;
+      --muted: #98a0ac;
+      --line: #2b3038;
+      --panel: #1a1d23;
+      --panel-2: #23272f;
       --accent: #7aa7ff;
+      --accent-fg: #0d1017;
       --bad-bg: #3a1e1c;
       --bad-fg: #ffb4ad;
-      --final-bg: #1b2740;
-      --final-fg: #b9cdff;
+      --bad-line: #6b302b;
+      --good-fg: #7fd3a1;
       --me-bg: #3a3320;
+      --me-line: #c79a12;
+      --ph-scheduled-bg: #2b3038; --ph-scheduled-fg: #c3cad6;
+      --ph-running-bg:   #10361f; --ph-running-fg:   #8fe0ac;
+      --ph-grace-bg:     #3d2c0b; --ph-grace-fg:     #f5cd7a;
+      --ph-finalising-bg:#2c1f45; --ph-finalising-fg:#cbb0f7;
+      --ph-final-bg:     #16264a; --ph-final-fg:     #b9cdff;
     }
   }
+
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { max-width: 100%; overflow-x: hidden; }   /* the page never scrolls sideways; tables do */
   body {
-    margin: 0; padding: 1.25rem;
-    background: var(--bg); color: var(--fg);
-    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    margin: 0; padding: 1rem .85rem 3rem; background: var(--bg); color: var(--fg);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   }
-  main { max-width: 60rem; margin: 0 auto; }
-  h1 { font-size: 1.3rem; margin: 0 0 .25rem; }
-  h2 { font-size: 1rem; margin: 0 0 .5rem; }
-  .muted { color: var(--muted); }
-  .row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: flex-end; }
-  .field { display: flex; flex-direction: column; gap: .2rem; }
-  label { font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
-  input, button, select {
-    font: inherit; padding: .4rem .55rem;
-    border: 1px solid var(--line); border-radius: 4px;
-    background: var(--bg); color: var(--fg);
+  main { max-width: 62rem; margin: 0 auto; }
+  h1 { font-size: 1.25rem; margin: 0; }
+  h2 { font-size: .95rem; margin: 0 0 .55rem; letter-spacing: .01em; }
+  p { margin: 0; }
+  .sub, .meta { color: var(--muted); font-size: .84rem; }
+  .meta { margin-top: .4rem; }
+  .tight { margin-top: .25rem; }
+
+  header.head {
+    display: flex; flex-wrap: wrap; gap: .6rem; margin-bottom: .9rem;
+    align-items: center; justify-content: space-between;
   }
-  button { cursor: pointer; background: var(--panel); }
-  button:hover { border-color: var(--accent); }
-  section {
-    border: 1px solid var(--line); border-radius: 6px;
-    padding: .85rem; margin: 1rem 0; background: var(--panel);
+  section.panel {
+    border: 1px solid var(--line); border-radius: 8px; background: var(--panel);
+    padding: .85rem; margin: .85rem 0;
+    min-width: 0;                                  /* lets the inner table container actually shrink */
   }
-  table { border-collapse: collapse; width: 100%; }
-  th, td { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(--line); }
-  th { font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
-  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
-  tr.me td { background: var(--me-bg); font-weight: 600; }
-  .banner { padding: .5rem .7rem; border-radius: 4px; margin-bottom: .6rem; }
-  .banner.final { background: var(--final-bg); color: var(--final-fg); font-weight: 600; }
-  .banner.error { background: var(--bad-bg); color: var(--bad-fg); }
-  .statusline { font-size: .82rem; color: var(--muted); margin-top: .5rem; }
-  .pill {
-    display: inline-block; padding: .05rem .45rem; border: 1px solid var(--line);
-    border-radius: 999px; font-size: .78rem;
+  section.danger { border-color: var(--bad-line); }
+  .row { display: flex; flex-wrap: wrap; gap: .55rem; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
+  .field.grow { flex: 1 1 14rem; }
+  label, .lbl, th {
+    font-size: .72rem; text-transform: uppercase; letter-spacing: .05em;
+    color: var(--muted); font-weight: 600;
   }
-  .hidden { display: none; }
-  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  input, select, button {
+    font: inherit; padding: .42rem .55rem; border-radius: 6px; max-width: 100%;
+    border: 1px solid var(--line); background: var(--bg); color: var(--fg);
+  }
+  input[type="number"] { width: 8.5rem; }
+  button { cursor: pointer; background: var(--panel-2); }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  button.danger { color: var(--bad-fg); border-color: var(--bad-line); }
+  button.link {
+    background: none; border: none; padding: 0; color: var(--accent);
+    text-decoration: underline; text-align: left;
+  }
+  /* One visible focus ring everywhere — the keyboard path is the one that breaks silently. */
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+  .badge {
+    display: inline-block; padding: .18rem .6rem; border-radius: 999px;
+    font-size: .75rem; font-weight: 700; letter-spacing: .06em;
+    background: var(--panel-2); color: var(--muted);
+  }
+  .badge.SCHEDULED  { background: var(--ph-scheduled-bg);  color: var(--ph-scheduled-fg); }
+  .badge.RUNNING    { background: var(--ph-running-bg);    color: var(--ph-running-fg); }
+  .badge.GRACE      { background: var(--ph-grace-bg);      color: var(--ph-grace-fg); }
+  .badge.FINALISING { background: var(--ph-finalising-bg); color: var(--ph-finalising-fg); }
+  .badge.FINAL      { background: var(--ph-final-bg);      color: var(--ph-final-fg); }
+
+  .banner { padding: .55rem .75rem; border-radius: 6px; margin: .6rem 0; font-size: .9rem; }
+  .banner.error { background: var(--bad-bg); color: var(--bad-fg); border: 1px solid var(--bad-line); }
+  .banner.final { background: var(--ph-final-bg); color: var(--ph-final-fg); font-weight: 600; }
+  /* The table scrolls inside this box; the page itself never does. */
+  .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; margin-top: .5rem; }
+  table { border-collapse: collapse; width: 100%; min-width: 20rem; }
+  th, td { text-align: left; padding: .38rem .5rem; border-bottom: 1px solid var(--line); }
+  th { white-space: nowrap; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td.user { word-break: break-all; }
+  tbody tr:last-child td { border-bottom: none; }
+  tr.me td { background: var(--me-bg); font-weight: 700; box-shadow: inset 3px 0 0 var(--me-line); }
+  .delta-ahead { color: var(--muted); }
+  .delta-behind { color: var(--good-fg); }
+  .pager { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; }
+  .pager button { min-width: 2.6rem; }
+  .state { font-size: .86rem; color: var(--muted); margin-top: .5rem; }
+  .state.busy::after { content: " …"; }
+  .ok { color: var(--good-fg); }
+  .err { color: var(--bad-fg); }
+  details summary { cursor: pointer; font-size: .86rem; font-weight: 600; margin-top: .6rem; }
+  details[open] summary { margin-bottom: .5rem; }
+  footer.note { color: var(--muted); font-size: .8rem; margin-top: 1.2rem; }
+
+  @media (max-width: 460px) {
+    body { padding: .75rem .6rem 2.5rem; }
+    .field.grow { flex-basis: 100%; }
+    .field, .field input, .field select { width: 100%; }
+    input[type="number"] { width: 100%; }
+    .pager button { flex: 1 1 auto; }
+  }
 </style>
 </head>
 <body>
 <main>
-  <h1>Live contest leaderboard</h1>
-  <p class="muted" id="subtitle">Pick a contest to watch.</p>
-
-  <section>
-    <div class="row">
-      <div class="field">
-        <label for="contestId">Contest id</label>
-        <input id="contestId" list="contestList" size="24" placeholder="c1" autocomplete="off">
-        <datalist id="contestList"></datalist>
-      </div>
-      <div class="field">
-        <label for="userId">Your user id</label>
-        <input id="userId" size="18" placeholder="u1" autocomplete="off">
-      </div>
-      <button id="watchBtn" type="button">Watch</button>
-      <button id="refreshBtn" type="button">Refresh now</button>
+  <header class="head">
+    <div>
+      <h1>Live contest leaderboard</h1>
+      <p class="sub" id="subtitle">Loading contests…</p>
     </div>
-    <div class="statusline" id="contestMeta">No contest selected.</div>
+    <span class="badge" id="phaseBadge" hidden>—</span>
+  </header>
+
+  <div class="banner error" id="errorBanner" hidden></div>
+  <div class="banner final" id="finalBanner" hidden>
+    This contest is <strong>FINAL</strong>. The standings below are frozen — no submission can change
+    them, and every rank comes from the stored results rather than the live index.
+  </div>
+
+  <!-- ------------------------------------------------------------------ contest picker -->
+  <section class="panel" aria-labelledby="h-contest">
+    <h2 id="h-contest">Contest</h2>
+    <div class="row">
+      <div class="field grow">
+        <label for="contestSelect">Watching</label>
+        <select id="contestSelect">
+          <option value="">Loading…</option>
+        </select>
+      </div>
+      <button id="refreshBtn" type="button">Refresh now</button>
+      <button id="pauseBtn" type="button" aria-pressed="false">Pause auto-refresh</button>
+    </div>
+    <p class="meta" id="contestMeta">No contest selected.</p>
+    <p class="state" id="status" role="status" aria-live="polite">Starting up.</p>
+    <!-- The countdown ticks every second; announcing it would make a screen reader unusable. -->
+    <p class="meta tight" id="countdown" aria-hidden="true">&nbsp;</p>
+
+    <details id="createBox">
+      <summary>Create a contest</summary>
+      <form class="row" id="createForm">
+        <div class="field grow">
+          <label for="newName">Name</label>
+          <input id="newName" placeholder="Friday Quiz" autocomplete="off" required>
+        </div>
+        <div class="field">
+          <label for="newId">Contest id</label>
+          <input id="newId" placeholder="auto from name" autocomplete="off" size="16">
+        </div>
+        <div class="field">
+          <label for="newMinutes">Ends in (minutes)</label>
+          <input id="newMinutes" type="number" min="1" max="10080" step="1" value="60">
+        </div>
+        <div class="field">
+          <label for="newGrace">Grace (seconds)</label>
+          <input id="newGrace" type="number" min="0" max="3600" step="1" value="5">
+        </div>
+        <button type="submit" class="primary">Create</button>
+      </form>
+      <p class="state" id="createStatus">Starts immediately; the id must be unique.</p>
+    </details>
   </section>
 
-  <section>
-    <h2>Submit a score</h2>
-    <!-- Present so the board can be exercised without a debugger or a curl one-liner. -->
-    <form class="row" id="submitForm">
+  <!-- ------------------------------------------------------------------------ the board -->
+  <section class="panel" aria-labelledby="h-board">
+    <h2 id="h-board">Standings</h2>
+    <div class="row">
       <div class="field">
+        <label for="pageSize">Rows per page</label>
+        <select id="pageSize">
+          <option value="10">10</option>
+          <option value="25" selected>25</option>
+          <option value="50">50</option>
+          <option value="100">100</option>
+        </select>
+      </div>
+      <div class="field grow">
+        <!-- A span, not a <label for>: the pager is a group of buttons, not a labellable control. -->
+        <span class="lbl" id="pagerLabel">Page</span>
+        <div class="pager" role="group" aria-labelledby="pagerLabel">
+          <button id="firstBtn" type="button" aria-label="First page" disabled>&laquo; First</button>
+          <button id="prevBtn"  type="button" aria-label="Previous page" disabled>&lsaquo; Prev</button>
+          <button id="nextBtn"  type="button" aria-label="Next page" disabled>Next &rsaquo;</button>
+          <button id="lastBtn"  type="button" aria-label="Last page" disabled>Last &raquo;</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table id="boardTable" hidden>
+        <thead>
+          <tr>
+            <th scope="col" class="num">Rank</th>
+            <th scope="col">Player</th>
+            <th scope="col" class="num">Score</th>
+          </tr>
+        </thead>
+        <tbody id="boardBody"></tbody>
+      </table>
+    </div>
+    <p class="state" id="boardState">Waiting for a contest.</p>
+  </section>
+
+  <!-- --------------------------------------------------------------------- find me -->
+  <section class="panel" aria-labelledby="h-me">
+    <h2 id="h-me">Find me</h2>
+    <form class="row" id="meForm">
+      <div class="field grow">
+        <label for="userId">Your user id</label>
+        <input id="userId" placeholder="u47231" autocomplete="off">
+      </div>
+      <button type="submit" class="primary">Find me</button>
+      <button type="button" id="clearMeBtn">Clear</button>
+    </form>
+    <div class="table-wrap">
+      <table id="meTable" hidden>
+        <thead>
+          <tr>
+            <th scope="col" class="num">Rank</th>
+            <th scope="col">Player</th>
+            <th scope="col" class="num">Score</th>
+            <th scope="col" class="num">vs you</th>
+          </tr>
+        </thead>
+        <tbody id="meBody"></tbody>
+      </table>
+    </div>
+    <p class="state" id="meState">Enter your user id to see the five players either side of you.</p>
+  </section>
+
+  <!-- ---------------------------------------------------------------- player search -->
+  <section class="panel" aria-labelledby="h-search">
+    <h2 id="h-search">Find a player</h2>
+    <form class="row" id="searchForm">
+      <div class="field grow">
+        <label for="searchInput">User id starts with</label>
+        <input id="searchInput" placeholder="u472" autocomplete="off"
+               aria-describedby="searchState">
+      </div>
+      <button type="submit">Search</button>
+      <button type="button" id="clearSearchBtn">Clear</button>
+    </form>
+    <div class="table-wrap">
+      <table id="searchTable" hidden>
+        <thead>
+          <tr>
+            <th scope="col" class="num">Rank</th>
+            <th scope="col">Player</th>
+            <th scope="col" class="num">Score</th>
+            <th scope="col">Go to</th>
+          </tr>
+        </thead>
+        <tbody id="searchBody"></tbody>
+      </table>
+    </div>
+    <p class="state" id="searchState">Type at least one character; results appear as you type.</p>
+  </section>
+
+  <!-- ------------------------------------------------------------------- submit a score -->
+  <section class="panel" aria-labelledby="h-submit">
+    <h2 id="h-submit">Submit a score</h2>
+    <form class="row" id="submitForm">
+      <div class="field grow">
         <label for="submitUser">User id</label>
-        <input id="submitUser" size="18" placeholder="u1" autocomplete="off">
+        <input id="submitUser" placeholder="u1" autocomplete="off">
       </div>
       <div class="field">
         <label for="submitScore">Score</label>
-        <input id="submitScore" type="number" min="0" max="1000000" step="1" size="10" placeholder="990">
+        <input id="submitScore" type="number" min="0" max="1000000" step="1" placeholder="990">
       </div>
-      <button type="submit">Submit</button>
+      <button type="submit" class="primary">Submit</button>
     </form>
-    <div class="statusline" id="submitStatus">&nbsp;</div>
+    <p class="state" id="submitState">
+      Best-only: a score lower than your current best is accepted but does not change your entry.
+    </p>
   </section>
 
-  <section>
-    <div class="banner final hidden" id="finalBanner">Final standings &mdash; this contest is closed.</div>
-    <div class="banner error hidden" id="errorBanner"></div>
-
-    <h2>Your rank</h2>
-    <div id="myRank" class="statusline">Enter a user id to see your position.</div>
-
-    <h2 style="margin-top:1rem">Top 25</h2>
-    <div id="boardState" class="statusline">Not loading yet.</div>
-    <table id="boardTable" class="hidden">
-      <thead>
-        <tr><th class="num">#</th><th>User</th><th class="num">Score</th></tr>
-      </thead>
-      <tbody id="boardBody"></tbody>
-    </table>
-    <div class="statusline" id="updatedLine">&mdash;</div>
+  <!-- ------------------------------------------------------------------- close contest -->
+  <section class="panel danger" aria-labelledby="h-close">
+    <h2 id="h-close">End this contest</h2>
+    <p class="meta" style="margin-top:0">
+      Closing sets the end time to now, which moves the contest into its <strong>grace window</strong>.
+      Submissions already in flight still land; the standings freeze when the grace window expires and
+      the scheduler finalises. It does not freeze the board instantly, and it cannot be undone.
+    </p>
+    <div class="row" style="margin-top:.6rem">
+      <button id="closeBtn" type="button" class="danger" disabled>Close contest now</button>
+    </div>
+    <p class="state" id="closeState">Pick a contest first.</p>
   </section>
 
-  <p class="muted" style="font-size:.8rem">
-    Rank is over players who have submitted at least once, not over registered users.
-    Live ranks come from the server's in-memory index; final ranks come from the stored results.
-  </p>
+  <footer class="note">
+    Rank is over players who have <em>submitted</em>, not over registered participants. While a
+    contest runs, ranks come from the server's in-memory index and the board from a short-TTL cache;
+    once FINAL, both come from the stored results.
+  </footer>
 </main>
 
 <script>
 (function () {
   "use strict";
 
-  // 30s is the poll interval the design sizes the server's top-N cache TTL under: the cache TTL and
-  // this interval are the same order, so a viewer never waits appreciably longer than one TTL for a
-  // change to appear, and N viewers of one contest still cost roughly one query per TTL.
-  var POLL_MS = 30000;
-  var LIMIT = 25;
+  // ----------------------------------------------------------------- constants and state
 
-  var LS_CONTEST = "leaderboard.contestId";
-  var LS_USER = "leaderboard.userId";
+  // 30s matches the order of the server's top-N cache TTL: a viewer never waits appreciably
+  // longer than one TTL for a change to appear, and N viewers cost roughly one query per TTL.
+  var POLL_SECONDS = 30;
+  var SEARCH_DEBOUNCE_MS = 250;
+  var SEARCH_LIMIT = 20;
+  var NEIGHBOUR_WINDOW = 5;
+
+  var LS = { contest: "lb.contestId", user: "lb.userId", size: "lb.pageSize", paused: "lb.paused" };
+
+  var state = {
+    contestId: "",
+    phase: "",
+    offset: 0,
+    limit: 25,
+    total: 0,          // submitterCount for the selected contest
+    hasMore: false,
+    boardLoaded: false,
+    lastGoodAt: null,  // Date of the last successful board load, or null
+    paused: false,
+    ticksLeft: POLL_SECONDS,
+    inFlight: false,
+    contestsSig: "",
+    closeNoticeUntil: 0   // until this instant, a poll must not overwrite the "you closed it" line
+  };
 
   var el = function (id) { return document.getElementById(id); };
-  var contestInput = el("contestId");
-  var userInput = el("userId");
-  var contestList = el("contestList");
-  var contestMeta = el("contestMeta");
-  var finalBanner = el("finalBanner");
-  var errorBanner = el("errorBanner");
-  var boardState = el("boardState");
-  var boardTable = el("boardTable");
-  var boardBody = el("boardBody");
-  var updatedLine = el("updatedLine");
-  var myRankBox = el("myRank");
-  var submitStatus = el("submitStatus");
+  var ui = {
+    subtitle: el("subtitle"), phaseBadge: el("phaseBadge"),
+    errorBanner: el("errorBanner"), finalBanner: el("finalBanner"),
+    select: el("contestSelect"), contestMeta: el("contestMeta"),
+    status: el("status"), countdown: el("countdown"),
+    pauseBtn: el("pauseBtn"), refreshBtn: el("refreshBtn"),
+    createForm: el("createForm"), createStatus: el("createStatus"),
+    pageSize: el("pageSize"),
+    firstBtn: el("firstBtn"), prevBtn: el("prevBtn"), nextBtn: el("nextBtn"), lastBtn: el("lastBtn"),
+    boardTable: el("boardTable"), boardBody: el("boardBody"), boardState: el("boardState"),
+    meForm: el("meForm"), userId: el("userId"), meTable: el("meTable"), meBody: el("meBody"),
+    meState: el("meState"),
+    searchForm: el("searchForm"), searchInput: el("searchInput"), searchTable: el("searchTable"),
+    searchBody: el("searchBody"), searchState: el("searchState"),
+    submitForm: el("submitForm"), submitUser: el("submitUser"), submitScore: el("submitScore"),
+    submitState: el("submitState"),
+    closeBtn: el("closeBtn"), closeState: el("closeState")
+  };
 
-  var timer = null;
-  var inFlight = false;
-  var lastGoodAt = null;   // wall-clock of the last successful poll, or null if we never got one
+  // ------------------------------------------------------------------------- small helpers
 
-  function hhmmss(date) {
+  function num(n) { return Number(n).toLocaleString(); }   // 47231 -> "47,231"
+
+  function hhmmss(d) {
     var p = function (n) { return (n < 10 ? "0" : "") + n; };
-    return p(date.getHours()) + ":" + p(date.getMinutes()) + ":" + p(date.getSeconds());
+    return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
   }
 
-  function show(node, on) { node.classList.toggle("hidden", !on); }
+  function show(node, on) { node.hidden = !on; }
 
-  function setError(message) {
-    if (message) {
-      errorBanner.textContent = message;
-      show(errorBanner, true);
-    } else {
-      show(errorBanner, false);
-    }
+  function setText(node, text, cls) {
+    node.textContent = text;
+    node.className = "state" + (cls ? " " + cls : "");
   }
 
-  // Every failure from the API carries {"code","message"}; a transport failure carries nothing at
-  // all. Both are surfaced verbatim rather than swallowed, so an unreachable API looks broken
-  // instead of looking like a leaderboard that stopped changing.
+  function store(key, value) {
+    try { localStorage.setItem(key, value); } catch (e) { /* private mode: remembering is a nicety */ }
+  }
+  function recall(key) {
+    try { return localStorage.getItem(key); } catch (e) { return null; }
+  }
+
+  // Every value below reaches the DOM through textContent or a created text node, never through
+  // innerHTML. User ids come from an unauthenticated API — anyone can submit as "<img onerror=...>"
+  // — so treating one as markup would be a stored XSS in a page that also drives POSTs.
+  function cell(text, cls) {
+    var td = document.createElement("td");
+    td.textContent = text;
+    if (cls) { td.className = cls; }
+    return td;
+  }
+
+  function clear(node) { while (node.firstChild) { node.removeChild(node.firstChild); } }
+
+  // -------------------------------------------------------------------------------- the API
+
   function ApiError(status, code, message) {
     this.status = status;
     this.code = code || "UNREACHABLE";
@@ -211,10 +456,12 @@
     return fetch(path, opts).then(function (res) {
       return res.text().then(function (text) {
         if (res.ok) {
-          if (!text) { return null; }               // POST /scores answers 200 with an empty body
+          if (!text) { return null; }                 // POST /scores answers 200 with no body
           try { return JSON.parse(text); }
-          catch (e) { throw new ApiError(res.status, "BAD_RESPONSE", "malformed JSON from server"); }
+          catch (e) { throw new ApiError(res.status, "BAD_RESPONSE", "malformed JSON from the server"); }
         }
+        // The error envelope is {"code","message"} and its messages are specific ("limit must be
+        // at least 1, got 0"). Surfacing them verbatim beats inventing a vaguer sentence here.
         var code = "HTTP_" + res.status, msg = text || ("HTTP " + res.status);
         try {
           var env = JSON.parse(text);
@@ -224,176 +471,603 @@
         throw new ApiError(res.status, code, msg);
       });
     }, function () {
-      throw new ApiError(0, "UNREACHABLE", "cannot reach the API (is the server running?)");
+      throw new ApiError(0, "UNREACHABLE", "cannot reach the API — is the server still running?");
     });
   }
 
-  function currentContest() { return contestInput.value.trim(); }
-  function currentUser() { return userInput.value.trim(); }
-
-  function loadContestList() {
-    api("GET", "/contests").then(function (list) {
-      contestList.textContent = "";
-      (list || []).forEach(function (c) {
-        var opt = document.createElement("option");
-        opt.value = c.contestId;
-        opt.label = c.name + " (" + c.phase + ")";
-        contestList.appendChild(opt);
-      });
-    }, function () { /* the poll below reports connectivity; do not double-report here */ });
+  function contestPath(suffix) {
+    return "/contests/" + encodeURIComponent(state.contestId) + (suffix || "");
   }
 
-  function renderBoard(payload) {
-    var entries = payload.entries || [];
-    boardBody.textContent = "";
+  function setError(err) {
+    if (!err) { show(ui.errorBanner, false); return; }
+    ui.errorBanner.textContent = err.code + " — " + err.message;
+    show(ui.errorBanner, true);
+  }
+
+  function announce(text) { ui.status.textContent = text; }
+
+  function freshnessLine() {
+    if (!state.lastGoodAt) { return "Never loaded successfully."; }
+    var stamp = "Last updated " + hhmmss(state.lastGoodAt);
+    return state.paused ? stamp + " · auto-refresh paused" : stamp + ".";
+  }
+
+  // ------------------------------------------------------------------------ contest picker
+
+  function loadContests() {
+    return api("GET", "/contests").then(function (list) {
+      list = list || [];
+      // Rebuild only on a real change: replacing the options on every poll would close an open
+      // dropdown under the user's cursor.
+      var sig = list.map(function (c) {
+        return c.contestId + "|" + c.phase + "|" + c.submitterCount + "|" + c.name;
+      }).join(";");
+      if (sig !== state.contestsSig) {
+        state.contestsSig = sig;
+        clear(ui.select);
+        if (list.length === 0) {
+          var none = document.createElement("option");
+          none.value = "";
+          none.textContent = "No contests yet — create one below";
+          ui.select.appendChild(none);
+        } else {
+          list.forEach(function (c) {
+            var opt = document.createElement("option");
+            opt.value = c.contestId;
+            opt.textContent = c.name + "  (" + c.contestId + ") · " + c.phase + " · " +
+              num(c.submitterCount) + " submitter" + (c.submitterCount === 1 ? "" : "s");
+            ui.select.appendChild(opt);
+          });
+        }
+        ui.select.value = state.contestId;
+        if (state.contestId && ui.select.value !== state.contestId) {
+          // The remembered contest is gone (or was never there): fall back to the first one.
+          state.contestId = list.length ? list[0].contestId : "";
+          ui.select.value = state.contestId;
+        }
+      }
+      if (!state.contestId && list.length) {
+        state.contestId = list[0].contestId;
+        ui.select.value = state.contestId;
+      }
+      return list;
+    });
+  }
+
+  function applyContest(c) {
+    state.phase = c.phase;
+    ui.phaseBadge.textContent = c.phase;
+    ui.phaseBadge.className = "badge " + c.phase;
+    show(ui.phaseBadge, true);
+    show(ui.finalBanner, c.phase === "FINAL");
+    ui.subtitle.textContent = "Watching " + c.name + ".";
+
+    ui.contestMeta.textContent = c.contestId + " · " + num(c.submitterCount) +
+      " submitter" + (c.submitterCount === 1 ? "" : "s") +
+      " · ends " + localTime(c.endsAt) + " · grace " + c.graceWindowSeconds + "s";
+
+    var frozen = c.phase === "FINAL";
+    ui.closeBtn.disabled = frozen;
+    if (frozen) {
+      setText(ui.closeState, "Already final — the standings are frozen.");
+    } else if (Date.now() > state.closeNoticeUntil) {
+      // The refresh that follows a close would otherwise wipe the confirmation the user just earned.
+      setText(ui.closeState,
+        "Ends the contest for everyone and starts the " + c.graceWindowSeconds + "s grace window.");
+    }
+  }
+
+  function localTime(iso) {
+    if (!iso) { return "?"; }
+    var d = new Date(iso);
+    return isNaN(d.getTime()) ? iso : d.toLocaleString();
+  }
+
+  function selectContest(id) {
+    state.contestId = id;
+    state.offset = 0;
+    state.boardLoaded = false;
+    state.lastGoodAt = null;
+    state.total = 0;
+    state.hasMore = false;
+    store(LS.contest, id);
+    clear(ui.boardBody);
+    show(ui.boardTable, false);
+    clearSearch();
+    clearMe("Enter your user id to see the five players either side of you.");
+    setText(ui.boardState, "Loading");
+    refreshAll(true);
+  }
+
+  // ------------------------------------------------------------------------------ the board
+
+  function renderBoard(page) {
+    var entries = page.entries || [];
+    var me = ui.userId.value.trim();
+    clear(ui.boardBody);
+
     if (entries.length === 0) {
-      show(boardTable, false);
-      boardState.textContent = "No scores submitted yet.";
+      show(ui.boardTable, false);
+      if (state.total === 0) {
+        setText(ui.boardState, "Nobody has submitted a score in this contest yet.");
+      } else if (state.offset > 0) {
+        setText(ui.boardState, "This page is past the end of the board — jump back to the first page.");
+      } else {
+        setText(ui.boardState, "No rows on this page.");
+      }
       return;
     }
-    var me = currentUser();
+
     entries.forEach(function (e) {
       var tr = document.createElement("tr");
       if (me && e.userId === me) { tr.className = "me"; }
-      [[e.rank, "num"], [e.userId, ""], [e.score, "num"]].forEach(function (cell) {
-        var td = document.createElement("td");
-        if (cell[1]) { td.className = cell[1]; }
-        td.textContent = String(cell[0]);       // textContent, never innerHTML: user ids are hostile
-        tr.appendChild(td);
-      });
-      boardBody.appendChild(tr);
+      tr.appendChild(cell(num(e.rank), "num"));
+      tr.appendChild(cell(e.userId, "user"));
+      tr.appendChild(cell(num(e.score), "num"));
+      ui.boardBody.appendChild(tr);
     });
-    show(boardTable, true);
-    boardState.textContent = "Showing top " + entries.length + " of " +
-      payload.submitterCount + " submitter" + (payload.submitterCount === 1 ? "" : "s") + ".";
+    show(ui.boardTable, true);
+
+    var from = state.offset + 1;
+    var to = state.offset + entries.length;
+    setText(ui.boardState, "Showing " + num(from) + "–" + num(to) + " of " + num(state.total) +
+      " submitter" + (state.total === 1 ? "" : "s") + ".");
   }
 
-  function renderMeta(payload) {
-    var phase = payload.phase || "?";
-    contestMeta.textContent = "";
-    var pill = document.createElement("span");
-    pill.className = "pill";
-    pill.textContent = phase;
-    contestMeta.appendChild(document.createTextNode(payload.contestId + " · phase "));
-    contestMeta.appendChild(pill);
-    show(finalBanner, phase === "FINAL");
+  function updatePager() {
+    var atStart = state.offset <= 0;
+    ui.firstBtn.disabled = atStart;
+    ui.prevBtn.disabled = atStart;
+    // Next follows hasMore from the server, never "the page looked short" — a full last page and
+    // a page with more behind it are indistinguishable by length alone.
+    ui.nextBtn.disabled = !state.hasMore;
+    ui.lastBtn.disabled = !state.hasMore;
   }
 
-  function refreshMyRank() {
-    var contestId = currentContest(), userId = currentUser();
-    if (!contestId || !userId) {
-      myRankBox.textContent = "Enter a user id to see your position.";
-      return;
+  function loadBoard() {
+    if (!state.contestId) { return Promise.resolve(); }
+    if (!state.boardLoaded) { setText(ui.boardState, "Loading", "busy"); }
+    var query = "/leaderboard?limit=" + state.limit + "&offset=" + state.offset;
+    return api("GET", contestPath(query)).then(function (page) {
+      state.total = page.submitterCount;
+      state.hasMore = !!page.hasMore;
+      // Trust the server's echo of offset/limit: it clamps limit to its configured maximum, and a
+      // page numbered from a limit we no longer use would mislabel "showing X–Y".
+      state.offset = typeof page.offset === "number" ? page.offset : state.offset;
+      if (typeof page.limit === "number" && page.limit > 0 && page.limit !== state.limit) {
+        state.limit = page.limit;
+        var opt = ui.pageSize.querySelector('option[value="' + page.limit + '"]');
+        if (opt) { ui.pageSize.value = String(page.limit); }
+      }
+      state.boardLoaded = true;
+      state.lastGoodAt = new Date();
+      renderBoard(page);
+      updatePager();
+      return page;
+    });
+  }
+
+  function lastPageOffset() {
+    if (state.total <= 0) { return 0; }
+    return Math.max(0, (Math.ceil(state.total / state.limit) - 1) * state.limit);
+  }
+
+  function goTo(offset) {
+    state.offset = Math.max(0, offset);
+    refreshBoardOnly();
+  }
+
+  function refreshBoardOnly() {
+    loadBoard().then(function () {
+      setError(null);
+      announce(freshnessLine());
+    }, reportFailure);
+  }
+
+  // ------------------------------------------------------------------------------- find me
+
+  function clearMe(message) {
+    clear(ui.meBody);
+    show(ui.meTable, false);
+    setText(ui.meState, message);
+  }
+
+  function renderNeighbourhood(payload) {
+    var entries = payload.entries || [];
+    clear(ui.meBody);
+    entries.forEach(function (e) {
+      var tr = document.createElement("tr");
+      var isMe = e.userId === payload.userId;
+      if (isMe) { tr.className = "me"; }
+      tr.appendChild(cell(num(e.rank), "num"));
+      tr.appendChild(cell(e.userId, "user"));
+      tr.appendChild(cell(num(e.score), "num"));
+      var delta = e.score - payload.score;
+      var td = cell(isMe ? "you" : (delta > 0 ? "+" + num(delta) : num(delta)),
+        "num " + (isMe ? "" : delta > 0 ? "delta-ahead" : "delta-behind"));
+      tr.appendChild(td);
+      ui.meBody.appendChild(tr);
+    });
+    show(ui.meTable, entries.length > 0);
+    setText(ui.meState, payload.userId + " is rank " + num(payload.rank) + " of " +
+      num(payload.outOf) + " submitters with " + num(payload.score) + " points (" +
+      payload.phase + ").");
+  }
+
+  function loadMe(quiet) {
+    var userId = ui.userId.value.trim();
+    if (!state.contestId || !userId) {
+      clearMe("Enter your user id to see the five players either side of you.");
+      return Promise.resolve();
     }
-    api("GET", "/contests/" + encodeURIComponent(contestId) + "/rank/" + encodeURIComponent(userId))
-      .then(function (r) {
-        myRankBox.textContent = r.userId + " — rank " + r.rank + " of " + r.outOf +
-          " submitters, score " + r.score + " (" + r.phase + ")";
-      }, function (err) {
-        // 404 here is a real, expected state and not an error: the player simply has no entry.
-        // Saying so explicitly beats leaving the line blank and looking like a load failure.
-        if (err.status === 404 || err.code === "ENTRY_NOT_FOUND") {
-          myRankBox.textContent = userId + " has not submitted a score in this contest yet.";
-        } else {
-          myRankBox.textContent = "Could not read your rank: " + err.message;
-        }
-      });
-  }
-
-  function poll() {
-    var contestId = currentContest();
-    if (!contestId || inFlight) { return; }
-    inFlight = true;
-    if (!lastGoodAt) { boardState.textContent = "Loading…"; }
-
-    api("GET", "/contests/" + encodeURIComponent(contestId) + "/leaderboard?limit=" + LIMIT)
+    if (!quiet) { setText(ui.meState, "Looking you up", "busy"); }
+    return api("GET", contestPath("/rank/" + encodeURIComponent(userId) +
+      "/around?window=" + NEIGHBOUR_WINDOW))
       .then(function (payload) {
-        setError(null);
-        renderMeta(payload);
-        renderBoard(payload);
-        lastGoodAt = new Date();
-        updatedLine.textContent = "Last updated " + hhmmss(lastGoodAt) +
-          " · server computed at " + (payload.computedAt || "?") +
-          " · refreshing every " + (POLL_MS / 1000) + "s";
-        refreshMyRank();
+        renderNeighbourhood(payload);
+        return payload;
       }, function (err) {
-        // Keep whatever rows are on screen, but stop claiming they are current.
-        setError(err.code + ": " + err.message);
-        if (err.status === 404) {
-          show(boardTable, false);
-          boardState.textContent = "No such contest.";
-          show(finalBanner, false);
+        // A 404 here is an expected state, not a failure: this player simply has no entry.
+        // Saying so beats a blank panel that looks like a broken request.
+        clear(ui.meBody);
+        show(ui.meTable, false);
+        if (err.status === 404 && err.code === "ENTRY_NOT_FOUND") {
+          setText(ui.meState, userId + " has not submitted a score in this contest yet — " +
+            "submit one below and you will appear on the board.", "err");
+        } else if (err.status === 404) {
+          setText(ui.meState, "No such contest any more.", "err");
+        } else {
+          setText(ui.meState, "Could not look you up — " + err.code + ": " + err.message, "err");
         }
-        updatedLine.textContent = lastGoodAt
-          ? "STALE — last successful update " + hhmmss(lastGoodAt) + "; retrying every " + (POLL_MS / 1000) + "s"
-          : "Never loaded successfully.";
-      })
-      .then(function () { inFlight = false; }, function () { inFlight = false; });
+        return null;
+      });
   }
 
-  function startWatching() {
-    var contestId = currentContest();
-    if (!contestId) {
-      setError("Enter a contest id first.");
-      return;
+  // Jump the board to the page holding this player, and show their neighbourhood.
+  function jumpToPlayer(userId) {
+    ui.userId.value = userId;
+    store(LS.user, userId);
+    if (!ui.submitUser.value) { ui.submitUser.value = userId; }
+    loadMe(false).then(function (payload) {
+      if (!payload) { return; }
+      state.offset = Math.max(0, Math.floor((payload.rank - 1) / state.limit) * state.limit);
+      refreshBoardOnly();
+      ui.meState.scrollIntoView({ block: "center", behavior: "smooth" });
+    });
+  }
+
+  // -------------------------------------------------------------------------------- search
+
+  var searchTimer = null;
+
+  function clearSearch() {
+    clear(ui.searchBody);
+    show(ui.searchTable, false);
+    setText(ui.searchState, "Type at least one character; results appear as you type.");
+  }
+
+  function runSearch() {
+    var q = ui.searchInput.value.trim();
+    if (!state.contestId) { setText(ui.searchState, "Pick a contest first.", "err"); return; }
+    if (!q) { clearSearch(); return; }
+    setText(ui.searchState, "Searching", "busy");
+    api("GET", contestPath("/players?q=" + encodeURIComponent(q) + "&limit=" + SEARCH_LIMIT))
+      .then(function (payload) {
+        var entries = payload.entries || [];
+        clear(ui.searchBody);
+        if (entries.length === 0) {
+          show(ui.searchTable, false);
+          setText(ui.searchState, "No player id starts with “" + q + "” in this contest.");
+          return;
+        }
+        entries.forEach(function (e) {
+          var tr = document.createElement("tr");
+          tr.appendChild(cell(num(e.rank), "num"));
+          tr.appendChild(cell(e.userId, "user"));
+          tr.appendChild(cell(num(e.score), "num"));
+          var td = document.createElement("td");
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "link";
+          btn.textContent = "neighbours";           // a button, so the jump is reachable by keyboard
+          btn.setAttribute("aria-label", "Show players around " + e.userId);
+          btn.addEventListener("click", function () { jumpToPlayer(e.userId); });
+          td.appendChild(btn);
+          tr.appendChild(td);
+          ui.searchBody.appendChild(tr);
+        });
+        show(ui.searchTable, true);
+        var capped = entries.length >= SEARCH_LIMIT;
+        setText(ui.searchState, capped
+          ? "Showing the first " + num(SEARCH_LIMIT) + " matches — there may be more. Type a longer prefix to narrow it."
+          : num(entries.length) + " match" + (entries.length === 1 ? "" : "es") + ".");
+      }, function (err) {
+        setText(ui.searchState, "Search failed — " + err.code + ": " + err.message, "err");
+      });
+  }
+
+  // ------------------------------------------------------------------------ auto-refresh
+
+  function refreshAll(initial) {
+    if (!state.contestId) {
+      announce("No contest selected.");
+      return Promise.resolve();
     }
-    try {
-      localStorage.setItem(LS_CONTEST, contestId);
-      localStorage.setItem(LS_USER, currentUser());
-    } catch (e) { /* private mode / storage disabled: remembering is a nicety, not a requirement */ }
+    if (state.inFlight) { return Promise.resolve(); }
+    state.inFlight = true;
 
-    lastGoodAt = null;
-    setError(null);
-    boardBody.textContent = "";
-    show(boardTable, false);
-    boardState.textContent = "Loading…";
-    updatedLine.textContent = "—";
-    document.getElementById("subtitle").textContent = "Watching " + contestId + ".";
-
-    if (timer) { clearInterval(timer); }
-    timer = setInterval(poll, POLL_MS);
-    poll();
+    return api("GET", contestPath())
+      .then(function (contest) {
+        applyContest(contest);
+        return loadBoard();
+      })
+      .then(function () {
+        setError(null);
+        announce(freshnessLine());
+        return ui.userId.value.trim() ? loadMe(true) : null;
+      })
+      .catch(reportFailure)
+      .then(function () {
+        state.inFlight = false;
+        state.ticksLeft = POLL_SECONDS;
+        if (initial) { renderCountdown(); }
+      });
   }
 
-  el("watchBtn").addEventListener("click", startWatching);
-  el("refreshBtn").addEventListener("click", poll);
-  contestInput.addEventListener("change", startWatching);
-  userInput.addEventListener("change", function () {
-    try { localStorage.setItem(LS_USER, currentUser()); } catch (e) {}
-    if (!el("submitUser").value) { el("submitUser").value = currentUser(); }
-    refreshMyRank();
+  // A failed poll must never blank the board: stale rows plus an honest "stale" line are far more
+  // useful than an empty panel, and the difference between the two is the whole point of the
+  // "last updated" line.
+  function reportFailure(err) {
+    if (!(err instanceof ApiError)) {
+      err = new ApiError(0, "CLIENT_ERROR", String(err && err.message ? err.message : err));
+    }
+    setError(err);
+    if (err.status === 404 && err.code === "CONTEST_NOT_FOUND") {
+      show(ui.boardTable, false);
+      clear(ui.boardBody);
+      setText(ui.boardState, "That contest no longer exists. Pick another one.", "err");
+      show(ui.phaseBadge, false);
+      show(ui.finalBanner, false);
+      state.contestsSig = "";            // force the picker to rebuild on the next poll
+    }
+    announce(state.lastGoodAt
+      ? "STALE — showing data from " + hhmmss(state.lastGoodAt) + ", the last successful refresh."
+      : "Nothing loaded yet: " + err.message);
+  }
+
+  function renderCountdown() {
+    if (!state.contestId) { ui.countdown.textContent = " "; return; }
+    ui.countdown.textContent = state.paused
+      ? "Auto-refresh paused — use “Refresh now”."
+      : "Auto-refresh in " + state.ticksLeft + "s.";
+  }
+
+  function setPaused(paused) {
+    state.paused = paused;
+    store(LS.paused, paused ? "1" : "0");
+    ui.pauseBtn.textContent = paused ? "Resume auto-refresh" : "Pause auto-refresh";
+    ui.pauseBtn.setAttribute("aria-pressed", paused ? "true" : "false");
+    if (!paused) { state.ticksLeft = POLL_SECONDS; }
+    renderCountdown();
+    announce(freshnessLine());
+  }
+
+  setInterval(function () {
+    if (state.paused || !state.contestId) { renderCountdown(); return; }
+    state.ticksLeft -= 1;
+    if (state.ticksLeft <= 0) {
+      state.ticksLeft = POLL_SECONDS;
+      loadContests().catch(function () { /* the board poll below reports connectivity */ });
+      refreshAll(false);
+    }
+    renderCountdown();
+  }, 1000);
+
+  // ------------------------------------------------------------------------------- wiring
+
+  ui.select.addEventListener("change", function () {
+    if (ui.select.value) { selectContest(ui.select.value); }
   });
 
-  el("submitForm").addEventListener("submit", function (ev) {
-    ev.preventDefault();
-    var contestId = currentContest();
-    var userId = el("submitUser").value.trim() || currentUser();
-    var raw = el("submitScore").value.trim();
-    if (!contestId) { submitStatus.textContent = "Pick a contest first."; return; }
-    if (!userId) { submitStatus.textContent = "User id is required."; return; }
-    if (raw === "" || isNaN(Number(raw))) { submitStatus.textContent = "Score must be a number."; return; }
+  ui.refreshBtn.addEventListener("click", function () {
+    state.ticksLeft = POLL_SECONDS;
+    loadContests().catch(function () {});
+    refreshAll(false);
+  });
 
-    submitStatus.textContent = "Submitting…";
-    // attemptTime is left off: the server stamps it, and a browser clock is not worth trusting.
-    api("POST", "/contests/" + encodeURIComponent(contestId) + "/scores",
-        { userId: userId, score: Number(raw) })
+  ui.pauseBtn.addEventListener("click", function () { setPaused(!state.paused); });
+
+  ui.pageSize.addEventListener("change", function () {
+    var next = parseInt(ui.pageSize.value, 10) || 25;
+    // Keep the first visible row visible across a page-size change instead of resetting to rank 1.
+    state.offset = Math.floor(state.offset / next) * next;
+    state.limit = next;
+    store(LS.size, String(next));
+    refreshBoardOnly();
+  });
+
+  ui.firstBtn.addEventListener("click", function () { goTo(0); });
+  ui.prevBtn.addEventListener("click", function () { goTo(state.offset - state.limit); });
+  ui.nextBtn.addEventListener("click", function () { goTo(state.offset + state.limit); });
+  ui.lastBtn.addEventListener("click", function () { goTo(lastPageOffset()); });
+
+  ui.meForm.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var userId = ui.userId.value.trim();
+    store(LS.user, userId);
+    if (userId && !ui.submitUser.value) { ui.submitUser.value = userId; }
+    loadMe(false).then(function () { renderBoardHighlight(); });
+  });
+
+  el("clearMeBtn").addEventListener("click", function () {
+    ui.userId.value = "";
+    store(LS.user, "");
+    clearMe("Enter your user id to see the five players either side of you.");
+    renderBoardHighlight();
+  });
+
+  // Re-mark the "me" row on the visible page without another round trip.
+  function renderBoardHighlight() {
+    var me = ui.userId.value.trim();
+    var rows = ui.boardBody.querySelectorAll("tr");
+    for (var i = 0; i < rows.length; i++) {
+      var userCell = rows[i].children[1];
+      rows[i].className = (me && userCell && userCell.textContent === me) ? "me" : "";
+    }
+  }
+
+  ui.searchForm.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    if (searchTimer) { clearTimeout(searchTimer); }
+    runSearch();
+  });
+
+  ui.searchInput.addEventListener("input", function () {
+    if (searchTimer) { clearTimeout(searchTimer); }
+    // Debounced: one request per pause in typing, not one per keystroke against a 100k table.
+    searchTimer = setTimeout(runSearch, SEARCH_DEBOUNCE_MS);
+  });
+
+  el("clearSearchBtn").addEventListener("click", function () {
+    ui.searchInput.value = "";
+    if (searchTimer) { clearTimeout(searchTimer); }
+    clearSearch();
+  });
+
+  ui.submitForm.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var userId = ui.submitUser.value.trim() || ui.userId.value.trim();
+    var raw = ui.submitScore.value.trim();
+    if (!state.contestId) { setText(ui.submitState, "Pick a contest first.", "err"); return; }
+    if (!userId) { setText(ui.submitState, "A user id is required.", "err"); return; }
+    if (raw === "" || isNaN(Number(raw))) { setText(ui.submitState, "Score must be a number.", "err"); return; }
+
+    setText(ui.submitState, "Submitting", "busy");
+    // attemptTime is left off deliberately: the server stamps it, and a browser clock is not worth
+    // trusting. The server clamps a client-supplied one anyway.
+    api("POST", contestPath("/scores"), { userId: userId, score: Number(raw) })
       .then(function () {
-        submitStatus.textContent = "Accepted at " + hhmmss(new Date()) +
-          " (a lower score than your best is accepted but does not change your entry).";
-        poll();
+        setText(ui.submitState, "Accepted at " + hhmmss(new Date()) +
+          " — a score below your current best is accepted but does not change your entry.", "ok");
+        if (!ui.userId.value.trim()) { ui.userId.value = userId; store(LS.user, userId); }
+        refreshAll(false);
       }, function (err) {
-        submitStatus.textContent = "Rejected — " + err.code + ": " + err.message;
+        setText(ui.submitState, "Rejected — " + err.code + ": " + err.message, "err");
       });
   });
 
-  try {
-    contestInput.value = localStorage.getItem(LS_CONTEST) || "";
-    userInput.value = localStorage.getItem(LS_USER) || "";
-  } catch (e) { /* ignore */ }
-  el("submitUser").value = userInput.value;
+  ui.closeBtn.addEventListener("click", function () {
+    if (!state.contestId) { return; }
+    // Irreversible and visible to every viewer, so it asks first.
+    if (!window.confirm("End \"" + state.contestId + "\" now?\n\n" +
+        "This starts the grace window; when it expires the standings freeze permanently.")) {
+      return;
+    }
+    setText(ui.closeState, "Closing", "busy");
+    api("POST", contestPath("/close")).then(function (contest) {
+      state.closeNoticeUntil = Date.now() + 30000;
+      applyContest(contest);
+      setText(ui.closeState, "Closed at " + hhmmss(new Date()) +
+        " — now in the grace window; the scheduler will finalise it shortly.", "ok");
+      state.contestsSig = "";
+      loadContests().catch(function () {});
+      refreshAll(false);
+    }, function (err) {
+      if (err.status === 409) {
+        setText(ui.closeState, "Already final — " + err.message, "err");
+        ui.closeBtn.disabled = true;
+      } else {
+        setText(ui.closeState, "Could not close — " + err.code + ": " + err.message, "err");
+      }
+    });
+  });
 
-  loadContestList();
-  if (contestInput.value) { startWatching(); }
+  function slugify(name) {
+    return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+  }
+
+  el("newName").addEventListener("input", function () {
+    var idField = el("newId");
+    if (!idField.dataset.touched) { idField.placeholder = slugify(this.value) || "auto from name"; }
+  });
+  el("newId").addEventListener("input", function () { this.dataset.touched = "1"; });
+
+  ui.createForm.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var name = el("newName").value.trim();
+    var id = el("newId").value.trim() || slugify(name);
+    var minutes = parseInt(el("newMinutes").value, 10);
+    var grace = parseInt(el("newGrace").value, 10);
+    if (!name) { setText(ui.createStatus, "A name is required.", "err"); return; }
+    if (!id) { setText(ui.createStatus, "Give the contest an id — the name has no usable letters.", "err"); return; }
+    if (!(minutes > 0)) { setText(ui.createStatus, "“Ends in” must be at least one minute.", "err"); return; }
+    if (!(grace >= 0)) { setText(ui.createStatus, "Grace seconds must not be negative.", "err"); return; }
+
+    setText(ui.createStatus, "Creating", "busy");
+    // startsAt is omitted, which the API reads as "starts now".
+    api("POST", "/contests", {
+      contestId: id,
+      name: name,
+      endsAt: new Date(Date.now() + minutes * 60000).toISOString(),
+      graceWindowSeconds: grace
+    }).then(function (contest) {
+      setText(ui.createStatus, "Created " + contest.contestId + " — now watching it.", "ok");
+      el("newName").value = "";
+      el("newId").value = "";
+      delete el("newId").dataset.touched;
+      state.contestsSig = "";
+      loadContests().then(function () {
+        ui.select.value = contest.contestId;
+        selectContest(contest.contestId);
+      }, function () { selectContest(contest.contestId); });
+    }, function (err) {
+      setText(ui.createStatus, "Could not create — " + err.code + ": " + err.message, "err");
+    });
+  });
+
+  // --------------------------------------------------------------------------------- boot
+
+  (function boot() {
+    var savedSize = parseInt(recall(LS.size), 10);
+    if ([10, 25, 50, 100].indexOf(savedSize) >= 0) {
+      state.limit = savedSize;
+      ui.pageSize.value = String(savedSize);
+    }
+    ui.userId.value = recall(LS.user) || "";
+    ui.submitUser.value = ui.userId.value;
+    state.contestId = recall(LS.contest) || "";
+    setPaused(recall(LS.paused) === "1");
+
+    announce("Loading contests…");
+    loadContests().then(function (list) {
+      if (!state.contestId) {
+        ui.subtitle.textContent = "No contest selected.";
+        setText(ui.boardState, list.length
+          ? "Pick a contest above."
+          : "There are no contests yet — create one above and it will appear here.");
+        announce(list.length ? "Pick a contest." : "No contests exist yet.");
+        return;
+      }
+      ui.select.value = state.contestId;
+      store(LS.contest, state.contestId);
+      setText(ui.boardState, "Loading", "busy");
+      refreshAll(true).then(function () {
+        if (ui.userId.value.trim()) { loadMe(false); }
+      });
+    }, function (err) {
+      setError(err);
+      ui.subtitle.textContent = "Could not reach the API.";
+      clear(ui.select);
+      var opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "Contest list unavailable";
+      ui.select.appendChild(opt);
+      setText(ui.boardState, "The server is not answering. The page keeps retrying every " +
+        POLL_SECONDS + "s.", "err");
+      announce("Cannot reach the API: " + err.message);
+    });
+  })();
 })();
 </script>
 </body>

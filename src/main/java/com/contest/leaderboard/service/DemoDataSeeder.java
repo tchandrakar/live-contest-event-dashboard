@@ -114,7 +114,10 @@ public final class DemoDataSeeder {
                 Instant now = clock.now();
                 contest = contests.create(connection, new Contest(
                         contestId,
-                        "Demo contest — " + participants + " participants",
+                        // Grouped, because this name is rendered verbatim in the UI and
+                        // "100000 participants" reads as noise next to every other
+                        // figure on the page.
+                        String.format("Demo contest — %,d participants", participants),
                         now.minusSeconds(3_600),
                         now.plusSeconds(86_400),
                         5,
