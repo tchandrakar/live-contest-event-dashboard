@@ -2,14 +2,17 @@
 #
 # One command to get the live contest leaderboard running.
 #
-#   ./run.sh          start Postgres and the API, then serve the board on :8080
+#   ./run.sh          install anything missing, then start Postgres and the API
+#   ./run.sh doctor   report what is installed and what is missing, change nothing
+#   ./run.sh install  install prerequisites only
 #   ./run.sh test     run the full test suite (needs Docker for Testcontainers)
 #   ./run.sh stop     stop Postgres and remove the container
 #   ./run.sh reset    stop Postgres and delete its volume, wiping all contests
 #   ./run.sh demo     start everything, then seed a live contest with players
 #
-# Everything it needs beyond a JDK and Docker is fetched by the Gradle wrapper,
-# so a fresh clone needs no other setup.
+# On a machine with nothing installed this will offer to install a JDK and
+# Docker for you. It always asks first and always shows the exact command it is
+# about to run; set LEADERBOARD_AUTO_INSTALL=1 to skip the prompts in CI.
 
 set -euo pipefail
 
@@ -18,6 +21,8 @@ cd "$(dirname "$0")"
 readonly APP_PORT="${LEADERBOARD_HTTP_PORT:-8080}"
 readonly DB_PORT="${LEADERBOARD_DB_PORT:-5432}"
 readonly COMPOSE_SERVICE="postgres"
+readonly JDK_FORMULA="openjdk@21"
+readonly AUTO_INSTALL="${LEADERBOARD_AUTO_INSTALL:-0}"
 
 # --- output -----------------------------------------------------------------
 
@@ -33,29 +38,137 @@ info() { printf '    %s%s%s\n' "$C_DIM" "$1" "$C_RESET"; }
 warn() { printf '%swarning:%s %s\n' "$C_YELLOW" "$C_RESET" "$1" >&2; }
 die() { printf '%serror:%s %s\n' "$C_RED" "$C_RESET" "$1" >&2; exit 1; }
 
-# --- prerequisites ----------------------------------------------------------
+# --- installing prerequisites -----------------------------------------------
 
-require_java() {
-  if command -v java >/dev/null 2>&1; then
-    return
+# Ask before changing the machine. Installing software is the one thing in this
+# script a user might not want done on their behalf, so it is always opt-in:
+# explicit consent, or LEADERBOARD_AUTO_INSTALL=1, or we stop and print the
+# command for them to run themselves.
+confirm_install() {
+  local what="$1" how="$2"
+
+  if [[ "$AUTO_INSTALL" == "1" ]]; then
+    info "installing ${what} (LEADERBOARD_AUTO_INSTALL=1)"
+    return 0
   fi
-  if [[ -n "${JAVA_HOME:-}" && -x "${JAVA_HOME}/bin/java" ]]; then
-    return
+
+  if [[ ! -t 0 ]]; then
+    die "${what} is missing and this is not an interactive shell.
+       Install it with:  ${how}
+       Or re-run with:   LEADERBOARD_AUTO_INSTALL=1 ./run.sh"
   fi
-  die "no java found. Install a JDK 17 or newer (the build provisions Java 21 itself):
-       brew install openjdk@21"
+
+  printf '\n    %s%s is missing.%s\n' "$C_BOLD" "$what" "$C_RESET"
+  printf '    I can install it by running:  %s%s%s\n' "$C_BOLD" "$how" "$C_RESET"
+  local reply
+  read -r -p "    Install it now? [y/N] " reply
+  case "$reply" in
+    [yY] | [yY][eE][sS]) return 0 ;;
+    *) die "declined. Install ${what} yourself with:  ${how}" ;;
+  esac
 }
 
-# Bring the Docker daemon up if we can. On macOS this is usually colima or
-# Docker Desktop; starting it here is the difference between one command and
-# three.
-require_docker() {
-  command -v docker >/dev/null 2>&1 \
-    || die "no docker found. Install Docker Desktop, or: brew install colima docker docker-compose"
+os_name() {
+  case "$(uname -s)" in
+    Darwin) echo macos ;;
+    Linux) echo linux ;;
+    *) echo other ;;
+  esac
+}
 
-  if docker info >/dev/null 2>&1; then
-    return
+have_brew() { command -v brew >/dev/null 2>&1; }
+
+require_brew() {
+  have_brew && return 0
+  confirm_install "Homebrew" \
+    '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
+  step "Installing Homebrew"
+  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  # A fresh install is not on PATH until the shell profile is re-read.
+  if [[ -x /opt/homebrew/bin/brew ]]; then
+    eval "$(/opt/homebrew/bin/brew shellenv)"
+  elif [[ -x /usr/local/bin/brew ]]; then
+    eval "$(/usr/local/bin/brew shellenv)"
   fi
+  have_brew || die "Homebrew installed but is not on PATH. Open a new terminal and re-run."
+}
+
+# Gradle itself needs a JDK 17+; the build then provisions Java 21 via its
+# toolchain, so any recent JDK is enough to bootstrap.
+java_present() {
+  command -v java >/dev/null 2>&1 && return 0
+  [[ -n "${JAVA_HOME:-}" && -x "${JAVA_HOME}/bin/java" ]] && return 0
+  return 1
+}
+
+# Homebrew's JDKs are keg-only and never land on PATH, so find one and export
+# JAVA_HOME for the Gradle wrapper rather than asking the user to do it.
+adopt_brew_jdk() {
+  have_brew || return 1
+  local prefix
+  for formula in "$JDK_FORMULA" openjdk openjdk@17; do
+    prefix="$(brew --prefix "$formula" 2>/dev/null || true)"
+    if [[ -n "$prefix" && -x "${prefix}/bin/java" ]]; then
+      export JAVA_HOME="${prefix}"
+      export PATH="${prefix}/bin:${PATH}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+ensure_java() {
+  java_present && return 0
+  adopt_brew_jdk && return 0
+
+  case "$(os_name)" in
+    macos)
+      require_brew
+      confirm_install "a JDK (${JDK_FORMULA})" "brew install ${JDK_FORMULA}"
+      step "Installing ${JDK_FORMULA}"
+      brew install "$JDK_FORMULA"
+      adopt_brew_jdk || die "installed ${JDK_FORMULA} but could not locate it"
+      ;;
+    linux)
+      die "no JDK found. Install one with your package manager, for example:
+       sudo apt-get install -y openjdk-21-jdk     # Debian/Ubuntu
+       sudo dnf install -y java-21-openjdk-devel  # Fedora/RHEL"
+      ;;
+    *)
+      die "no JDK found and I do not know how to install one on this platform.
+       Install a JDK 17 or newer and re-run."
+      ;;
+  esac
+}
+
+docker_cli_present() { command -v docker >/dev/null 2>&1; }
+docker_daemon_up() { docker info >/dev/null 2>&1; }
+
+ensure_docker_cli() {
+  docker_cli_present && return 0
+
+  case "$(os_name)" in
+    macos)
+      require_brew
+      confirm_install "Docker (colima runtime + docker CLI)" \
+        "brew install colima docker docker-compose"
+      step "Installing colima, docker and docker-compose"
+      brew install colima docker docker-compose
+      ;;
+    linux)
+      die "no docker found. Install it with, for example:
+       curl -fsSL https://get.docker.com | sudo sh
+       sudo usermod -aG docker \"\$USER\"   # then log out and back in"
+      ;;
+    *)
+      die "no docker found and I do not know how to install it on this platform."
+      ;;
+  esac
+  docker_cli_present || die "docker installed but is not on PATH. Open a new terminal and re-run."
+}
+
+start_docker_daemon() {
+  docker_daemon_up && return 0
 
   if command -v colima >/dev/null 2>&1; then
     step "Docker is not running — starting colima"
@@ -71,17 +184,73 @@ require_docker() {
     step "Docker is not running — starting Docker Desktop"
     open -a Docker
   else
-    die "the Docker daemon is not running. Start Docker Desktop or run 'colima start'."
+    die "the Docker daemon is not running and I could not find colima or Docker Desktop."
   fi
 
   info "waiting for the Docker daemon"
-  for _ in $(seq 1 60); do
-    if docker info >/dev/null 2>&1; then
-      return
-    fi
+  for _ in $(seq 1 90); do
+    docker_daemon_up && return 0
     sleep 2
   done
-  die "the Docker daemon did not come up within 2 minutes"
+  die "the Docker daemon did not come up within 3 minutes"
+}
+
+ensure_prerequisites() {
+  ensure_java
+  ensure_docker_cli
+  start_docker_daemon
+}
+
+cmd_doctor() {
+  local missing=0
+
+  step "Checking prerequisites"
+
+  if java_present || adopt_brew_jdk; then
+    printf '    %s✓%s java     %s\n' "$C_GREEN" "$C_RESET" \
+      "$(java -version 2>&1 | head -1)"
+  else
+    printf '    %s✗%s java     not found — ./run.sh install will fetch %s\n' \
+      "$C_RED" "$C_RESET" "$JDK_FORMULA"
+    missing=1
+  fi
+
+  if docker_cli_present; then
+    printf '    %s✓%s docker   %s\n' "$C_GREEN" "$C_RESET" \
+      "$(docker --version 2>/dev/null || echo 'cli present')"
+  else
+    printf '    %s✗%s docker   not found — ./run.sh install will fetch colima + docker\n' \
+      "$C_RED" "$C_RESET"
+    missing=1
+  fi
+
+  if docker_daemon_up; then
+    printf '    %s✓%s daemon   running (%s)\n' "$C_GREEN" "$C_RESET" \
+      "$(docker info --format '{{.ServerVersion}}' 2>/dev/null)"
+  else
+    printf '    %s✗%s daemon   not running — ./run.sh will start it\n' "$C_YELLOW" "$C_RESET"
+  fi
+
+  if port_in_use "$APP_PORT"; then
+    printf '    %s✗%s :%s    already in use\n' "$C_YELLOW" "$C_RESET" "$APP_PORT"
+  else
+    printf '    %s✓%s :%s    free\n' "$C_GREEN" "$C_RESET" "$APP_PORT"
+  fi
+
+  echo
+  if [[ "$missing" == "1" ]]; then
+    info "run './run.sh install' to install what is missing"
+  else
+    info "everything needed is present — './run.sh' will start the system"
+  fi
+}
+
+cmd_install() {
+  ensure_prerequisites
+  step "All prerequisites are installed"
+  info "java:   $(java -version 2>&1 | head -1)"
+  info "docker: $(docker --version 2>/dev/null)"
+  info "run './run.sh' to start the system"
 }
 
 compose() {
@@ -119,8 +288,7 @@ port_in_use() {
 # --- commands ---------------------------------------------------------------
 
 cmd_start() {
-  require_java
-  require_docker
+  ensure_prerequisites
   start_postgres
 
   if port_in_use "$APP_PORT"; then
@@ -138,8 +306,7 @@ cmd_start() {
 }
 
 cmd_test() {
-  require_java
-  require_docker
+  ensure_prerequisites
   step "Running the test suite"
   info "integration tests start their own throwaway Postgres via Testcontainers"
   ./gradlew test --console=plain
@@ -160,8 +327,7 @@ cmd_reset() {
 }
 
 cmd_demo() {
-  require_java
-  require_docker
+  ensure_prerequisites
   start_postgres
 
   if port_in_use "$APP_PORT"; then
@@ -223,24 +389,33 @@ usage() {
   cat <<'USAGE'
 Live contest leaderboard
 
-  ./run.sh          start Postgres and the API on :8080
+  ./run.sh          install anything missing, then start Postgres and the API
   ./run.sh demo     start everything and seed a contest with 40 players
+  ./run.sh doctor   report what is installed and what is missing
+  ./run.sh install  install prerequisites only, then stop
   ./run.sh test     run the full test suite
   ./run.sh stop     stop Postgres, keeping its data
   ./run.sh reset    stop Postgres and wipe its data
 
+On a machine with nothing set up, plain './run.sh' is enough: it offers to
+install a JDK and Docker, starts the Docker daemon, brings up Postgres, runs
+the schema migrations and serves the board on :8080.
+
 Environment:
-  LEADERBOARD_HTTP_PORT   port for the API           (default 8080)
-  LEADERBOARD_DB_PORT     port Postgres binds to     (default 5432)
+  LEADERBOARD_HTTP_PORT     port for the API         (default 8080)
+  LEADERBOARD_DB_PORT       port Postgres binds to   (default 5432)
+  LEADERBOARD_AUTO_INSTALL  set to 1 to install prerequisites without prompting
 USAGE
 }
 
 case "${1:-start}" in
   start) cmd_start ;;
+  demo) cmd_demo ;;
+  doctor) cmd_doctor ;;
+  install) cmd_install ;;
   test) cmd_test ;;
   stop) cmd_stop ;;
   reset) cmd_reset ;;
-  demo) cmd_demo ;;
   -h | --help | help) usage ;;
   *) usage; die "unknown command '${1}'" ;;
 esac
