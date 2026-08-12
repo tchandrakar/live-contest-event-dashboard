@@ -19,24 +19,41 @@ One command, from a fresh clone:
 ```
 
 That installs anything missing (JDK, Docker — asking first, and printing the exact command before it
-runs), starts the Docker daemon, brings up Postgres, applies the schema and serves the API and web UI
-on **<http://localhost:8080/>**.
+runs), starts the Docker daemon, brings up Postgres, applies the schema, **loads 100,000
+participants**, and serves the API and web UI on **<http://localhost:8080/>**.
 
-To see it doing something immediately, seed a contest with 40 players:
+The board is populated the moment it comes up — open <http://localhost:8080/> and watch
+`demo-100k`. An empty leaderboard demonstrates nothing; the interesting behaviour here (a rank deep
+in the pack, a top-N that must not rescan 100k rows, a tie-break that decides most of the board) only
+shows up at scale.
 
-```bash
-./run.sh demo
 ```
+seeded contest 'demo-100k' with 100000 participants in 1771 ms
+```
+
+Seeding runs **only when the contest has no entries**, so restarting is instant:
+
+```
+contest 'demo-100k' already holds 100000 entries — not seeding
+```
+
+The data is **generated from a fixed random seed**, not checked in as SQL: identical on every machine
+and every run, without putting megabytes of `INSERT` statements in the repository or forcing the load
+to happen unconditionally as a migration. Scores are deliberately coarse — ~2,000 distinct values
+across 100,000 players, so roughly 50 players share each score and the tie-break decides most of the
+board rather than a rare edge.
 
 | Command | What it does |
 | --- | --- |
-| `./run.sh` | Install what's missing, then start Postgres and the API |
-| `./run.sh demo` | The above, plus a live contest seeded with 40 players |
+| `./run.sh` | Install what's missing, start Postgres and the API, seed 100,000 participants |
+| `./run.sh --seed 5000` | Same, with a smaller board |
+| `./run.sh --no-seed` | Same, but start with an empty database |
+| `./run.sh demo` | Also create a small 40-player contest and print curl commands for it |
 | `./run.sh doctor` | Report what's installed and what isn't; changes nothing |
 | `./run.sh install` | Install prerequisites only |
 | `./run.sh test` | Run the full test suite |
 | `./run.sh stop` | Stop Postgres, keeping its data |
-| `./run.sh reset` | Stop Postgres and wipe its data |
+| `./run.sh reset` | Stop Postgres and wipe its data, so the next start seeds again |
 
 Set `LEADERBOARD_AUTO_INSTALL=1` to skip the install prompts in CI. A non-interactive shell refuses
 to install rather than doing it silently.
@@ -339,6 +356,9 @@ is `LEADERBOARD_` followed by the field name in upper snake case. Defaults match
 | `LEADERBOARD_TOPN_TTL_SECONDS` | `5` | Staleness bound on the live top-N board. Ranks from `getMyRank` are never cached, so this bounds the board only |
 | `LEADERBOARD_MAX_LIMIT` | `100` | Upper clamp on `?limit=` and the depth of the cached list |
 | `LEADERBOARD_LIFECYCLE_TICK_SECONDS` | `1` | How often the scheduler looks for contests due to finalise |
+| `LEADERBOARD_SEED_ON_START` | `true` | Load demo data at startup when the contest is empty |
+| `LEADERBOARD_SEED_CONTEST_ID` | `demo-100k` | Id of the seeded contest |
+| `LEADERBOARD_SEED_PARTICIPANTS` | `100000` | How many players to generate |
 
 Two more are read by `run.sh` rather than by the app:
 
@@ -346,6 +366,8 @@ Two more are read by `run.sh` rather than by the app:
 |---|---|---|
 | `LEADERBOARD_DB_PORT` | `5432` | Port Postgres binds to on the host |
 | `LEADERBOARD_AUTO_INSTALL` | unset | Set to `1` to install prerequisites without prompting |
+
+`--seed [N]` and `--no-seed` are shorthand for the two seeding variables above.
 
 ```bash
 LEADERBOARD_HTTP_PORT=9090 LEADERBOARD_JDBC_URL=jdbc:postgresql://db:5432/leaderboard ./gradlew run

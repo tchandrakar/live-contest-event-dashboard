@@ -291,6 +291,13 @@ cmd_start() {
   ensure_prerequisites
   start_postgres
 
+  if [[ "${LEADERBOARD_SEED_ON_START:-true}" == "false" ]]; then
+    info "starting without seed data (--no-seed)"
+  else
+    info "seeding ${LEADERBOARD_SEED_PARTICIPANTS:-100000} participants on first start"
+    info "already-seeded databases are detected and skipped, so restarts are instant"
+  fi
+
   if port_in_use "$APP_PORT"; then
     die "port ${APP_PORT} is already in use. Stop whatever holds it, or set
        LEADERBOARD_HTTP_PORT=8081 ./run.sh"
@@ -390,7 +397,7 @@ usage() {
 Live contest leaderboard
 
   ./run.sh          install anything missing, then start Postgres and the API
-  ./run.sh demo     start everything and seed a contest with 40 players
+  ./run.sh demo     start everything and seed a small contest with 40 players
   ./run.sh doctor   report what is installed and what is missing
   ./run.sh install  install prerequisites only, then stop
   ./run.sh test     run the full test suite
@@ -399,16 +406,62 @@ Live contest leaderboard
 
 On a machine with nothing set up, plain './run.sh' is enough: it offers to
 install a JDK and Docker, starts the Docker daemon, brings up Postgres, runs
-the schema migrations and serves the board on :8080.
+the schema migrations, loads 100,000 participants and serves the board on :8080.
+
+Options:
+  --seed [N]    seed N participants on start   (default 100000)
+  --no-seed     start with an empty database
+
+Seeding only happens when the contest has no entries yet, so restarting an
+already-seeded database costs nothing. './run.sh reset' wipes it if you want
+the load to happen again.
 
 Environment:
-  LEADERBOARD_HTTP_PORT     port for the API         (default 8080)
-  LEADERBOARD_DB_PORT       port Postgres binds to   (default 5432)
-  LEADERBOARD_AUTO_INSTALL  set to 1 to install prerequisites without prompting
+  LEADERBOARD_HTTP_PORT         port for the API         (default 8080)
+  LEADERBOARD_DB_PORT           port Postgres binds to   (default 5432)
+  LEADERBOARD_AUTO_INSTALL      set to 1 to install prerequisites without prompting
+  LEADERBOARD_SEED_ON_START     true or false            (default true)
+  LEADERBOARD_SEED_PARTICIPANTS how many players to load (default 100000)
+  LEADERBOARD_SEED_CONTEST_ID   the seeded contest id    (default demo-100k)
 USAGE
 }
 
-case "${1:-start}" in
+# Flags may appear before or after the subcommand, so './run.sh --no-seed' and
+# './run.sh start --seed 5000' both work.
+COMMAND=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --no-seed)
+      export LEADERBOARD_SEED_ON_START=false
+      shift
+      ;;
+    --seed)
+      export LEADERBOARD_SEED_ON_START=true
+      # An optional count: './run.sh --seed 5000' for a smaller board.
+      if [[ "${2:-}" =~ ^[0-9]+$ ]]; then
+        export LEADERBOARD_SEED_PARTICIPANTS="$2"
+        shift
+      fi
+      shift
+      ;;
+    --seed=*)
+      export LEADERBOARD_SEED_ON_START=true
+      export LEADERBOARD_SEED_PARTICIPANTS="${1#*=}"
+      shift
+      ;;
+    -*)
+      usage
+      die "unknown option '${1}'"
+      ;;
+    *)
+      [[ -n "$COMMAND" ]] && die "more than one command given: '${COMMAND}' and '${1}'"
+      COMMAND="$1"
+      shift
+      ;;
+  esac
+done
+
+case "${COMMAND:-start}" in
   start) cmd_start ;;
   demo) cmd_demo ;;
   doctor) cmd_doctor ;;
@@ -417,5 +470,5 @@ case "${1:-start}" in
   stop) cmd_stop ;;
   reset) cmd_reset ;;
   -h | --help | help) usage ;;
-  *) usage; die "unknown command '${1}'" ;;
+  *) usage; die "unknown command '${COMMAND}'" ;;
 esac
