@@ -16,7 +16,10 @@ public record Config(
         int httpPort,
         int topNCacheTtlSeconds,
         int maxLeaderboardLimit,
-        int lifecycleTickSeconds) {
+        int lifecycleTickSeconds,
+        boolean seedOnStart,
+        String seedContestId,
+        int seedParticipants) {
 
     public Config {
         // Only the two values whose zero has no sensible meaning. httpPort 0
@@ -29,6 +32,10 @@ public record Config(
             throw new IllegalArgumentException(
                     "maxLeaderboardLimit must be at least 1, got " + maxLeaderboardLimit);
         }
+        if (seedParticipants < 0) {
+            throw new IllegalArgumentException(
+                    "seedParticipants must not be negative, got " + seedParticipants);
+        }
     }
 
     public static Config fromEnv() {
@@ -40,7 +47,23 @@ public record Config(
                 integer("LEADERBOARD_HTTP_PORT", 8080),
                 integer("LEADERBOARD_TOPN_TTL_SECONDS", 5),
                 integer("LEADERBOARD_MAX_LIMIT", 100),
-                integer("LEADERBOARD_LIFECYCLE_TICK_SECONDS", 1));
+                integer("LEADERBOARD_LIFECYCLE_TICK_SECONDS", 1),
+                bool("LEADERBOARD_SEED_ON_START", true),
+                string("LEADERBOARD_SEED_CONTEST_ID", "demo-100k"),
+                integer("LEADERBOARD_SEED_PARTICIPANTS", 100_000));
+    }
+
+    private static boolean bool(String name, boolean fallback) {
+        var raw = System.getenv(name);
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        return switch (raw.trim().toLowerCase()) {
+            case "1", "true", "yes", "on" -> true;
+            case "0", "false", "no", "off" -> false;
+            default -> throw new IllegalArgumentException(
+                    name + " must be true or false, got '" + raw + "'");
+        };
     }
 
     private static String string(String name, String fallback) {

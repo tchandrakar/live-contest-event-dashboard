@@ -69,7 +69,13 @@ abstract class PostgresIntegrationTest {
                     0,      // httpPort — no HTTP server in these tests
                     5,      // topNCacheTtlSeconds
                     100,    // maxLeaderboardLimit
-                    1);     // lifecycleTickSeconds
+                    1,      // lifecycleTickSeconds
+                    // Seeding off by default: a test that wants it builds its own Config.
+                    // Loading 100k rows before every test would dominate the suite and
+                    // would leave rows behind that other tests do not expect.
+                    false,  // seedOnStart
+                    "demo-100k",
+                    100_000);
             db = new Database(config);
             db.migrate();
         }

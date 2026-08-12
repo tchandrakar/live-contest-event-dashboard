@@ -43,33 +43,41 @@ public final class ContestRepository {
         return db;
     }
 
+    private static final String INSERT_CONTEST = """
+            INSERT INTO contest (contest_id, name, starts_at, ends_at,
+                                 grace_window_seconds, phase, finalised_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """;
+
     public Contest create(Contest contest) {
-        var sql = """
-                INSERT INTO contest (contest_id, name, starts_at, ends_at,
-                                     grace_window_seconds, phase, finalised_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """;
-        return db.inTransaction(c -> {
-            try (var ps = c.prepareStatement(sql)) {
-                ps.setString(1, contest.contestId());
-                ps.setString(2, contest.name());
-                ps.setObject(3, utc(contest.startsAt()));
-                ps.setObject(4, utc(contest.endsAt()));
-                ps.setInt(5, contest.graceWindowSeconds());
-                ps.setString(6, contest.finalised() ? "FINAL" : "OPEN");
-                ps.setObject(7, utc(contest.finalisedAt()));
-                ps.executeUpdate();
-            } catch (SQLException e) {
-                // A duplicate id is a caller error, not a store failure, so it must not
-                // be swallowed by Database's blanket STORE_UNAVAILABLE mapping.
-                if (UNIQUE_VIOLATION.equals(e.getSQLState())) {
-                    throw LeaderboardException.invalid(
-                            "contest '" + contest.contestId() + "' already exists");
-                }
-                throw e;
+        return db.inTransaction(c -> create(c, contest));
+    }
+
+    /**
+     * Creates a contest on a caller-owned connection, for when the insert has to share
+     * a transaction with later work — seeding creates the contest and bulk-loads its
+     * entries as one unit, so a failure part-way leaves no half-populated contest.
+     */
+    public Contest create(Connection c, Contest contest) throws SQLException {
+        try (var ps = c.prepareStatement(INSERT_CONTEST)) {
+            ps.setString(1, contest.contestId());
+            ps.setString(2, contest.name());
+            ps.setObject(3, utc(contest.startsAt()));
+            ps.setObject(4, utc(contest.endsAt()));
+            ps.setInt(5, contest.graceWindowSeconds());
+            ps.setString(6, contest.finalised() ? "FINAL" : "OPEN");
+            ps.setObject(7, utc(contest.finalisedAt()));
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            // A duplicate id is a caller error, not a store failure, so it must not
+            // be swallowed by Database's blanket STORE_UNAVAILABLE mapping.
+            if (UNIQUE_VIOLATION.equals(e.getSQLState())) {
+                throw LeaderboardException.invalid(
+                        "contest '" + contest.contestId() + "' already exists");
             }
-            return contest;
-        });
+            throw e;
+        }
+        return contest;
     }
 
     public Optional<Contest> find(String contestId) {

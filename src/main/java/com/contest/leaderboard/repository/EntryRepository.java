@@ -6,7 +6,11 @@ import com.contest.leaderboard.model.Entry;
 import com.contest.leaderboard.model.RankIndex;
 import com.contest.leaderboard.model.RankedEntry;
 import com.contest.leaderboard.service.SubmissionGate;
+import org.postgresql.copy.CopyManager;
+import org.postgresql.core.BaseConnection;
 
+import java.io.IOException;
+import java.io.StringReader;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -251,6 +255,69 @@ public final class EntryRepository {
                 }
             }
         });
+    }
+
+    private static final String COUNT_ENTRIES = """
+            SELECT count(*)
+              FROM contest_entry
+             WHERE contest_id = ?""";
+
+    /** How many players have an entry in this contest. */
+    public int countEntries(String contestId) {
+        return db.withConnection(c -> countEntries(c, contestId));
+    }
+
+    /** As {@link #countEntries(String)}, on a caller-owned connection. */
+    public int countEntries(Connection c, String contestId) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(COUNT_ENTRIES)) {
+            ps.setString(1, contestId);
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getInt(1);
+            }
+        }
+    }
+
+    /**
+     * Bulk-loads pre-built entries with {@code COPY}, for seeding only.
+     *
+     * <p>{@code COPY} rather than a batch of inserts because the difference at 100k
+     * rows is seconds versus minutes: it skips per-row statement planning and writes
+     * far less WAL. That makes it the wrong tool for anything a player triggers — it
+     * takes no row locks and does no conditional merge, so it can happily write two
+     * rows for one player and violate the primary key. It is safe here only because
+     * the caller has already established that the contest has no entries at all.
+     *
+     * @return the number of rows written
+     */
+    public long copyIn(Connection connection, List<Entry> batch) throws SQLException {
+        if (batch.isEmpty()) {
+            return 0L;
+        }
+        var copy = new CopyManager(connection.unwrap(BaseConnection.class));
+        var tsv = new StringBuilder(batch.size() * 96);
+        for (Entry e : batch) {
+            tsv.append(escape(e.contestId())).append('\t')
+                    .append(escape(e.userId())).append('\t')
+                    .append(e.score()).append('\t')
+                    .append(e.seq()).append('\t')
+                    .append(OffsetDateTime.ofInstant(e.submittedAt(), ZoneOffset.UTC)).append('\t')
+                    .append(OffsetDateTime.ofInstant(e.attemptTime(), ZoneOffset.UTC)).append('\n');
+        }
+        try {
+            return copy.copyIn(
+                    "COPY contest_entry (contest_id, user_id, score, seq, submitted_at, attempt_time)"
+                            + " FROM STDIN",
+                    new StringReader(tsv.toString()));
+        } catch (IOException e) {
+            throw new LeaderboardException(RejectionReason.STORE_UNAVAILABLE,
+                    "bulk load failed", e);
+        }
+    }
+
+    /** COPY's text format gives tab, newline and backslash their own meaning. */
+    private static String escape(String value) {
+        return value.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n");
     }
 
     /**

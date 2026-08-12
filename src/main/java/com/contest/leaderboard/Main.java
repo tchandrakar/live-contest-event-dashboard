@@ -8,6 +8,7 @@ import com.contest.leaderboard.repository.Database;
 import com.contest.leaderboard.repository.EntryRepository;
 import com.contest.leaderboard.service.ContestLifecycleScheduler;
 import com.contest.leaderboard.service.ContestRuntimeRegistry;
+import com.contest.leaderboard.service.DemoDataSeeder;
 import com.contest.leaderboard.service.LeaderboardService;
 import com.contest.leaderboard.service.SubmissionGate;
 import com.contest.leaderboard.service.TopNCache;
@@ -55,6 +56,11 @@ public final class Main {
                     config.maxLeaderboardLimit());
 
             var service = new LeaderboardService(contests, entries, runtimes, gate, topNCache, clock, config);
+
+            // Before the port opens, so the first request already sees a full board rather
+            // than an empty one. A no-op when the contest already has entries, which is
+            // what makes a restart cheap.
+            new DemoDataSeeder(contests, entries, runtimes, clock, config).seedIfAbsent();
 
             scheduler = new ContestLifecycleScheduler(service, clock,
                     Duration.ofSeconds(config.lifecycleTickSeconds()));
