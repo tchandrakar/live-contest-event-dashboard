@@ -1,0 +1,33 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: leaderboard-db
+    environment:
+      POSTGRES_DB: leaderboard
+      POSTGRES_USER: leaderboard
+      POSTGRES_PASSWORD: leaderboard
+    ports:
+      - "5432:5432"
+    volumes:
+      - leaderboard-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U leaderboard -d leaderboard"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    command:
+      # Group commit: the reason no application-level write coalescer exists.
+      # See ARCHITECTURE-REVIEW.md F5.
+      - postgres
+      - -c
+      - synchronous_commit=on
+      - -c
+      - commit_delay=100
+      - -c
+      - commit_siblings=10
+      # contest_entry is update-heavy; leave room for HOT updates.
+      - -c
+      - autovacuum_vacuum_scale_factor=0.02
+
+volumes:
+  leaderboard-pgdata:
