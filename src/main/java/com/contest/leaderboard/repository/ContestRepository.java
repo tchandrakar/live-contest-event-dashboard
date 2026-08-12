@@ -150,6 +150,24 @@ public final class ContestRepository {
     }
 
     /**
+     * Brings the deadline forward so an operator can end a contest on demand: the contest
+     * drops into GRACE immediately and the lifecycle scheduler finalises it as usual.
+     *
+     * <p>Runs on the caller's connection because the update must share the transaction that
+     * holds {@code FOR UPDATE} on the row (see {@link #lockShared}). Opening its own
+     * connection would leave a gap between the lock and the write in which a submitter
+     * could commit under the old deadline and land in a contest already declared over.
+     */
+    public void updateEndsAt(Connection c, String contestId, Instant endsAt) throws SQLException {
+        var sql = "UPDATE contest SET ends_at = ? WHERE contest_id = ?";
+        try (var ps = c.prepareStatement(sql)) {
+            ps.setObject(1, utc(endsAt));
+            ps.setString(2, contestId);
+            ps.executeUpdate();
+        }
+    }
+
+    /**
      * Contests past their grace window that still owe a final result — the work list for
      * startup recovery and for the lifecycle scheduler. The deadline is computed in SQL so
      * it uses each contest's own grace window rather than a client-side guess.

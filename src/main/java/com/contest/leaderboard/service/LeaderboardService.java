@@ -5,6 +5,8 @@ import com.contest.leaderboard.exception.LeaderboardException;
 import com.contest.leaderboard.exception.RejectionReason;
 import com.contest.leaderboard.model.Contest;
 import com.contest.leaderboard.model.ContestRuntime;
+import com.contest.leaderboard.model.Entry;
+import com.contest.leaderboard.model.LeaderboardPage;
 import com.contest.leaderboard.model.RankIndex;
 import com.contest.leaderboard.model.RankedEntry;
 import com.contest.leaderboard.repository.ContestRepository;
@@ -18,6 +20,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.OptionalInt;
 
@@ -46,6 +50,9 @@ public final class LeaderboardService {
 
     /** Mirrors SubmissionGate's limit on userId, and the schema's text keys. */
     private static final int MAX_ID_LENGTH = 128;
+
+    /** A neighbourhood is context, not a page: past ~50 either side it is just a slower board. */
+    private static final int MAX_NEIGHBOUR_WINDOW = 50;
 
     private final Database db;
     private final ContestRepository contests;
@@ -202,6 +209,37 @@ public final class LeaderboardService {
     }
 
     /**
+     * Any window onto the board, so the 99,900 players below the top-N stop being invisible.
+     *
+     * <p>Deliberately not routed through {@link TopNCache}. That cache holds exactly one
+     * top-N list per contest and is invalidated on every improving submission; keying it by
+     * offset as well would either grow it without bound — a contest of 100,000 players has
+     * 10,000 pages of ten — or, if bounded, reduce its hit rate to noise for the one query
+     * that actually repeats. {@link #getLeaderboard} stays the cached fast path for the
+     * common "show me the top" case; deep pages are rare, indexed and cheap enough to serve
+     * from the store each time.
+     */
+    public LeaderboardPage getLeaderboardPage(String contestId, int offset, int limit) {
+        if (offset < 0) {
+            throw LeaderboardException.invalid("offset must not be negative, got " + offset);
+        }
+        if (limit < 1) {
+            throw LeaderboardException.invalid("limit must be at least 1, got " + limit);
+        }
+        int effectiveLimit = Math.min(limit, config.maxLeaderboardLimit());
+
+        Contest contest = getContest(contestId);
+        // The denominator the client needs to render "2,340-2,349 of 100,000", and the only
+        // thing that makes hasMore answerable without a second round trip.
+        int total = submitterCount(contestId);
+
+        List<RankedEntry> page = contest.finalised()
+                ? entries.findPageFinal(contestId, offset, effectiveLimit)
+                : entries.findPageLive(contestId, offset, effectiveLimit);
+        return LeaderboardPage.of(page, offset, effectiveLimit, total);
+    }
+
+    /**
      * This player's live rank.
      *
      * <p><b>Rank is over submitters, not over everyone registered.</b> A player who has
@@ -230,6 +268,69 @@ public final class LeaderboardService {
         return new RankedEntry(userId, placement.score(), rank);
     }
 
+    /**
+     * The players immediately above and below one player.
+     *
+     * <p>This is the view a competitor actually wants. At 100,000 players a rank number on
+     * its own says nothing: "47,231" does not tell you whether the player ahead is one point
+     * up or ten thousand, whether you moved because you improved or because someone above you
+     * did, or how much a single attempt is worth. The neighbours answer all three.
+     *
+     * <p>Rank is resolved first — by exactly the route {@link #getMyRank} uses, stored
+     * standings once final and the in-heap index while live — and the surrounding rows are
+     * then fetched through {@link #getLeaderboardPage}, so ordering, clamping and the
+     * live/final split cannot drift between this view and the board it is a window into.
+     */
+    public LeaderboardPage getNeighbourhood(String contestId, String userId, int window) {
+        int effectiveWindow = Math.clamp(window, 1, MAX_NEIGHBOUR_WINDOW);
+
+        Contest contest = getContest(contestId);
+        int rank = contest.finalised()
+                ? entries.findFinal(contestId, userId)
+                        .orElseThrow(() -> notSubmitted(contestId, userId)).rank()
+                : runtimes.forContest(contestId).rankIndex().rankOf(userId)
+                        .orElseThrow(() -> notSubmitted(contestId, userId));
+
+        // Ranks are 1-based, offsets are 0-based. Near the top the window is truncated rather
+        // than shifted down: rank 2 shows one player above it, not five taken from below.
+        int offset = Math.max(0, rank - effectiveWindow - 1);
+        return getLeaderboardPage(contestId, offset, 2 * effectiveWindow + 1);
+    }
+
+    /**
+     * Players whose id starts with the given prefix — the only way to find someone among
+     * 100,000 without knowing their exact id.
+     */
+    public List<RankedEntry> searchPlayers(String contestId, String query, int limit) {
+        if (query == null || query.isBlank()) {
+            throw LeaderboardException.invalid("query must not be blank");
+        }
+        String prefix = query.trim();
+        int effectiveLimit = Math.clamp(limit, 1, config.maxLeaderboardLimit());
+
+        Contest contest = getContest(contestId);
+        if (contest.finalised()) {
+            // Rank is a stored column now, so the store can return it with the match.
+            return entries.searchFinal(contestId, prefix, effectiveLimit);
+        }
+
+        // Live, rank lives only in the in-heap index, so each match has to be joined to it
+        // here. A row can be committed a moment before the post-commit publish applies it to
+        // the index (see submitScore), and a player the index does not know yet is dropped
+        // rather than shown with a guessed or zero rank — one fewer result is a smaller lie
+        // than a wrong position on the board.
+        RankIndex index = runtimes.forContest(contestId).rankIndex();
+        var ranked = new ArrayList<RankedEntry>();
+        for (Entry match : entries.searchLive(contestId, prefix, effectiveLimit)) {
+            index.rankOf(match.userId())
+                    .ifPresent(rank -> ranked.add(new RankedEntry(match.userId(), match.score(), rank)));
+        }
+        // The store returns matches in id order; sorting by rank makes search output read
+        // like the leaderboard it belongs to rather than like a database dump.
+        ranked.sort(Comparator.comparingInt(RankedEntry::rank));
+        return ranked;
+    }
+
     /** The denominator behind every rank: how many players have submitted at least once. */
     public int submitterCount(String contestId) {
         Contest contest = getContest(contestId);
@@ -239,6 +340,50 @@ public final class LeaderboardService {
     }
 
     // --- finalisation -------------------------------------------------------
+
+    /**
+     * Ends the submission window now, on an operator's say-so instead of the wall clock.
+     *
+     * <p><b>This does not finalise the contest.</b> It moves {@code ends_at} to the current
+     * instant and nothing else: the contest drops straight into GRACE, in-flight attempts
+     * whose {@code attemptTime} falls inside the window still land, and the lifecycle
+     * scheduler materialises the standings once the grace window closes, by exactly the path
+     * a naturally-expired contest takes. Writing the final results here instead would discard
+     * precisely the submissions the grace window exists to protect — a player who pressed
+     * submit a second before the close would lose the attempt to network latency.
+     *
+     * <p>Under {@code FOR UPDATE}, so the new deadline commits with the same barrier
+     * finalisation uses and no submitter can be mid-flight against the old one.
+     */
+    public Contest closeContest(String contestId) {
+        Instant now = clock.now();
+
+        Contest closed = db.inTransaction(c -> {
+            Contest contest = contests.lockExclusive(c, contestId)
+                    .orElseThrow(() -> LeaderboardException.contestNotFound(contestId));
+            if (contest.finalised()) {
+                throw LeaderboardException.closed(
+                        "contest '" + contestId + "' is already final and cannot be closed again");
+            }
+
+            // Contest requires endsAt to be after startsAt, so a contest that has not started
+            // yet closes at its own start instant. Same outcome — an empty submission window
+            // that finalises one grace period later — without persisting a row that the model
+            // would then refuse to read back on every subsequent request.
+            Instant endsAt = now.isAfter(contest.startsAt()) ? now : contest.startsAt().plusMillis(1);
+            contests.updateEndsAt(c, contestId, endsAt);
+            return new Contest(contest.contestId(), contest.name(), contest.startsAt(), endsAt,
+                    contest.graceWindowSeconds(), false, null);
+        });
+
+        // The cached top-N carries no phase itself, but clients re-read the board right after
+        // closing; dropping it keeps the standings they see consistent with a contest that is
+        // now in GRACE rather than up to a TTL behind it.
+        topNCache.invalidate(contestId);
+        LOG.info("closed contest '{}' at {}; finalises after {}s grace",
+                contestId, closed.endsAt(), closed.graceWindowSeconds());
+        return closed;
+    }
 
     /**
      * Materialises the final standings if the contest is past its grace window.

@@ -89,10 +89,63 @@ public final class EntryRepository {
              ORDER BY score DESC, seq ASC, user_id ASC
              LIMIT ?""";
 
+    /**
+     * The same {@code ORDER BY} as {@link #TOP_LIVE}, verbatim, for the same reason:
+     * it must not drift from {@code EntryOrdering.COMPARATOR} or page N of the board
+     * stops lining up with page N-1.
+     *
+     * <p>Cost, plainly: {@code OFFSET} does not skip work. Postgres walks that many
+     * index entries and throws them away before it returns the first row, so paging
+     * to offset 90,000 in a 100k contest costs roughly 90,000 index entries of work.
+     * That is acceptable here — the scan is covered by {@code contest_entry_rank_idx}
+     * so it never touches the heap, and 100k is small in absolute terms — but it is
+     * linear in depth, not constant. If deep paging ever becomes hot the fix is
+     * keyset pagination: carry the last-seen {@code (score, seq, user_id)} tuple and
+     * ask for {@code WHERE (score, seq, user_id) < (?, ?, ?)}, which resumes the
+     * index scan at the right leaf instead of re-walking to it.
+     */
+    private static final String PAGE_LIVE = """
+            SELECT user_id, score
+              FROM contest_entry
+             WHERE contest_id = ?
+             ORDER BY score DESC, seq ASC, user_id ASC
+            OFFSET ? LIMIT ?""";
+
     private static final String TOP_FINAL = """
             SELECT user_id, score, rank
               FROM contest_result
              WHERE contest_id = ?
+             ORDER BY rank ASC
+             LIMIT ?""";
+
+    /**
+     * Once ranks are materialised, paging is a bounded range scan on
+     * {@code contest_result_rank_idx} — the planner seeks straight to rank
+     * {@code offset+1} and stops at {@code offset+limit}. So unlike {@link #PAGE_LIVE}
+     * the final board costs the same at rank 90,000 as at rank 1, which is the payoff
+     * for having written the ranks down at finalisation.
+     */
+    private static final String PAGE_FINAL = """
+            SELECT user_id, score, rank
+              FROM contest_result
+             WHERE contest_id = ? AND rank > ? AND rank <= ?
+             ORDER BY rank ASC""";
+
+    /**
+     * A prefix match on the leading columns of the primary key, so it is an index
+     * scan over one contest's slice, not a scan of the table.
+     */
+    private static final String SEARCH_LIVE = """
+            SELECT contest_id, user_id, score, seq, submitted_at, attempt_time
+              FROM contest_entry
+             WHERE contest_id = ? AND user_id LIKE ? ESCAPE '\\'
+             ORDER BY user_id ASC
+             LIMIT ?""";
+
+    private static final String SEARCH_FINAL = """
+            SELECT user_id, score, rank
+              FROM contest_result
+             WHERE contest_id = ? AND user_id LIKE ? ESCAPE '\\'
              ORDER BY rank ASC
              LIMIT ?""";
 
@@ -206,6 +259,104 @@ public final class EntryRepository {
                 }
             }
         });
+    }
+
+    /**
+     * One page of a live board. Rank is the position in the full ordering, so it is
+     * {@code offset + position + 1} rather than a re-count from 1.
+     */
+    public List<RankedEntry> findPageLive(String contestId, int offset, int limit) {
+        return db.withConnection(c -> {
+            try (PreparedStatement ps = c.prepareStatement(PAGE_LIVE)) {
+                ps.setString(1, contestId);
+                ps.setInt(2, offset);
+                ps.setInt(3, limit);
+                try (ResultSet rs = ps.executeQuery()) {
+                    var out = new ArrayList<RankedEntry>(Math.min(limit, 256));
+                    int position = 0;
+                    while (rs.next()) {
+                        out.add(new RankedEntry(rs.getString(1), rs.getInt(2), offset + ++position));
+                    }
+                    return List.copyOf(out);
+                }
+            }
+        });
+    }
+
+    /** One page of a finalised board. Rank is read, never re-derived. */
+    public List<RankedEntry> findPageFinal(String contestId, int offset, int limit) {
+        return db.withConnection(c -> {
+            try (PreparedStatement ps = c.prepareStatement(PAGE_FINAL)) {
+                ps.setString(1, contestId);
+                ps.setInt(2, offset);
+                // widened: offset + limit is caller-supplied and must not wrap
+                ps.setLong(3, (long) offset + limit);
+                try (ResultSet rs = ps.executeQuery()) {
+                    var out = new ArrayList<RankedEntry>(Math.min(limit, 256));
+                    while (rs.next()) {
+                        out.add(new RankedEntry(rs.getString(1), rs.getInt(2), rs.getInt(3)));
+                    }
+                    return List.copyOf(out);
+                }
+            }
+        });
+    }
+
+    /**
+     * Players in a live contest whose id starts with {@code userIdPrefix}. Returns
+     * raw entries, not standings: a live rank is not knowable from a prefix scan and
+     * has to come from the in-heap index.
+     */
+    public List<Entry> searchLive(String contestId, String userIdPrefix, int limit) {
+        return db.withConnection(c -> {
+            try (PreparedStatement ps = c.prepareStatement(SEARCH_LIVE)) {
+                ps.setString(1, contestId);
+                ps.setString(2, likePrefix(userIdPrefix));
+                ps.setInt(3, limit);
+                try (ResultSet rs = ps.executeQuery()) {
+                    var out = new ArrayList<Entry>(Math.min(limit, 256));
+                    while (rs.next()) {
+                        out.add(new Entry(
+                                rs.getString(1),
+                                rs.getString(2),
+                                rs.getInt(3),
+                                rs.getLong(4),
+                                readInstant(rs, 5),
+                                readInstant(rs, 6)));
+                    }
+                    return List.copyOf(out);
+                }
+            }
+        });
+    }
+
+    /** Players in a finalised contest whose id starts with {@code userIdPrefix}. */
+    public List<RankedEntry> searchFinal(String contestId, String userIdPrefix, int limit) {
+        return db.withConnection(c -> {
+            try (PreparedStatement ps = c.prepareStatement(SEARCH_FINAL)) {
+                ps.setString(1, contestId);
+                ps.setString(2, likePrefix(userIdPrefix));
+                ps.setInt(3, limit);
+                try (ResultSet rs = ps.executeQuery()) {
+                    var out = new ArrayList<RankedEntry>(Math.min(limit, 256));
+                    while (rs.next()) {
+                        out.add(new RankedEntry(rs.getString(1), rs.getInt(2), rs.getInt(3)));
+                    }
+                    return List.copyOf(out);
+                }
+            }
+        });
+    }
+
+    /**
+     * Backslash, {@code %} and {@code _} are all LIKE metacharacters, so a caller's
+     * literal text has to be escaped before the trailing {@code %} is appended.
+     * Otherwise a {@code %} typed into the search box turns a bounded index prefix
+     * lookup into a full scan of the contest — and a bare {@code _} quietly matches
+     * players the user did not ask for.
+     */
+    private static String likePrefix(String literal) {
+        return literal.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%";
     }
 
     public Optional<Entry> find(String contestId, String userId) {
