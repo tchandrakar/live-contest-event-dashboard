@@ -114,12 +114,21 @@ curl -sS 'localhost:8080/contests/friday-quiz/leaderboard?limit=10'
 
 ```json
 {"contestId":"friday-quiz","phase":"RUNNING","computedAt":"2026-08-12T10:30:04Z","submitterCount":3,
+ "offset":0,"limit":10,"hasMore":false,
  "entries":[{"userId":"u1","score":990,"rank":1},
             {"userId":"u7","score":990,"rank":2},
             {"userId":"u3","score":875,"rank":3}]}
 ```
 
-`limit` defaults to 10 and is clamped to 100; `limit=0` or negative is a `400`.
+`limit` defaults to 10 and is clamped to 100; `limit=0` or negative is a `400`. `offset` defaults to
+0, so the board is pageable to the very bottom:
+
+```bash
+curl -sS 'localhost:8080/contests/demo-100k/leaderboard?offset=99975&limit=25'   # the last page of 100,000
+```
+
+Use `hasMore` rather than a short page to decide whether there is a next page — a short page is
+ambiguous, since it can mean the end of the board *or* a `limit` clamp.
 
 ### Read one player's rank
 
@@ -133,6 +142,50 @@ curl -sS localhost:8080/contests/friday-quiz/rank/u1
 
 `outOf` is the number of **submitters**, not the number of participants — a lurker who never
 submitted is not in the denominator, and gets a `404 ENTRY_NOT_FOUND`.
+
+### See who is around you
+
+A rank on its own is meaningless at scale: "47,231" tells you nothing about whether the next player
+up is one point ahead or ten thousand. This returns the slice of the board centred on a player.
+
+```bash
+curl -sS 'localhost:8080/contests/demo-100k/rank/player50000/around?window=2'
+```
+
+```json
+{"contestId":"demo-100k","phase":"RUNNING","userId":"player50000","rank":7036,"score":930000,
+ "outOf":100000,
+ "entries":[{"userId":"player45310","score":930000,"rank":7034},
+            {"userId":"player47103","score":930000,"rank":7035},
+            {"userId":"player50000","score":930000,"rank":7036},
+            {"userId":"player50378","score":930000,"rank":7037},
+            {"userId":"player55084","score":930000,"rank":7038}]}
+```
+
+`window` defaults to 5 and is clamped to 1–50. It clamps at both ends of the board rather than
+running off it.
+
+### Find a player
+
+```bash
+curl -sS 'localhost:8080/contests/demo-100k/players?q=player999&limit=5'
+```
+
+A prefix match on the leading columns of the primary key, so it is an index scan rather than a table
+scan. `LIKE` metacharacters in `q` are escaped, so a query of `%` matches players literally called
+`%` rather than turning into a full scan. `matches` is the number **returned**, not the number that
+exist — the query is capped.
+
+### End a contest early
+
+```bash
+curl -sS -X POST localhost:8080/contests/friday-quiz/close
+```
+
+Sets `endsAt` to now, which moves the contest into `GRACE`. It deliberately does **not** freeze the
+board on the spot: in-flight in-time attempts still land, and the scheduler materialises the
+standings when the grace window closes. Finalising immediately would discard exactly the submissions
+the grace window exists to protect.
 
 ### Everything else
 
@@ -329,6 +382,18 @@ concurrency primitive, acknowledge-after-commit, and the single-deployable topol
 ```bash
 ./gradlew test
 ```
+
+The suite is **160 tests**: 95 unit tests that need nothing, and 65 integration tests that run
+against a real Postgres.
+
+| Suite | Covers |
+|---|---|
+| `ConcurrentSubmitIT` | No lost updates across 50 threads on one player; dense 1..n ranks across 200 concurrent players; the in-heap index still agreeing with the database after a write storm |
+| `IdempotencyAndOrderingIT` | Duplicate and out-of-order delivery changing nothing |
+| `ContestLifecycleIT` | The grace window, the freeze barrier, finalisation and startup recovery |
+| `PaginationAndSearchIT` | Pages that never overlap and concatenate back to one large page; neighbourhood clamping; `LIKE` metacharacters neutralised |
+| `HttpApiIT` | Routing, status codes, the error envelope and JSON shapes, driven over a real socket |
+| `DemoDataSeederIT` | Seeding idempotency, the flag, determinism, score clustering |
 
 The integration tests use **Testcontainers** and need a working Docker daemon — they start their own
 throwaway Postgres 16 container and do not touch the `docker compose` database. Without Docker they
